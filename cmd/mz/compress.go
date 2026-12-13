@@ -1,0 +1,895 @@
+// Copyright 2025 MinIO Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tree-db/minlz"
+	"github.com/tree-db/minlz/cmd/internal/filepathx"
+	"github.com/tree-db/minlz/cmd/internal/readahead"
+)
+
+func mainCompress(args []string) {
+	var (
+		fs = flag.NewFlagSet("compress", flag.ExitOnError)
+
+		nocomp             = fs.Bool("0", false, "Perform no compression")
+		superFast          = fs.Bool("xfast", false, "Compress fastest, with a major compression loss")
+		faster             = fs.Bool("1", false, "Compress faster, but with a minor compression loss")
+		_                  = fs.Bool("2", true, "Default compression speed")
+		slower             = fs.Bool("3", false, "Compress more, but a lot slower")
+		ultra              = fs.Bool("ultra", false, "Compress the most, about 20 times slower than -3, up to 75 times on very compressible data. Needs about 180MB of memory per -cpu thread with 8MB blocks, 125MB with -classic")
+		classic            = fs.Bool("classic", false, "Write classic MinLZ blocks, which all MinLZ decoders can read. Without it, SIMD blocks are written, which need a decoder for MinLZ format specification v1.1")
+		simdDelta          = fs.Bool("simd.delta", false, "Store SIMD literals as deltas, mainly for binary data. Not with -classic, -0, -3 or -ultra, which decide themselves")
+		recomp             = fs.Bool("recomp", false, "Recompress MinLZ, Snappy or S2 input")
+		blockSize          = fs.String("bs", "8M", "Max block size. Examples: 64K, 256K, 1M, 8M. Must be power of two and <= 8MB")
+		index              = fs.Bool("index", true, "Add seek index")
+		padding            = fs.String("pad", "1", "Pad size to a multiple of this value, Examples: 500, 64K, 256K, 1M, 4M, etc")
+		searchTable        = fs.Bool("search", false, "Add search table")
+		searchLen          = fs.Int("search.len", 6, "Add search tables with given match length (1-8)")
+		searchPfx          = fs.String("search.prefixes", "", "Search table prefix bytes (e.g. '=', '=:')")
+		searchPfxEsc       = fs.String("search.prefixes.esc", "", prefixesEscUsage)
+		searchPfxString    = fs.String("search.prefix", "", "Single value longer prefix, eg 'id:\\\"'")
+		searchExtras       = fs.Int("search.extras", 0, "Requires -search.prefix: emit Extras+1 windows per prefix occurrence (0-15). matchLen+extras must be <= 16")
+		searchMax          = fs.Int("search.max", 75, "Discards search table entries with a population percentage higher than this")
+		searchLim          = fs.Int("search.lim", 25, "Stops reducing search tables when reduced population exceeds this percentage. Auto-tightened to 10 when a prefix is set, unless explicitly overridden.")
+		searchUncompressed = fs.Bool("search.uncompressed", false, "Disable per-block search-table compression (default emits 0x46 chunks)")
+		searchCompSkip     = fs.Float64("search.compress.skip", 10.0, "Skip search table compression when |popcount - 50%| < this percentage")
+		searchSidecar      = fs.Bool("search.sidecar", false, "Emit search index to a sidecar file (<output>"+minlzSidecarExt+") instead of inline in the main stream")
+
+		// Shared
+		block  = fs.Bool("block", false, "Use as a single block. Will load content into memory. Max 8MB.")
+		safe   = fs.Bool("safe", false, "Do not overwrite output files")
+		cpu    = fs.Int("cpu", runtime.GOMAXPROCS(0), "Maximum number of threads to use")
+		stdout = fs.Bool("c", false, "Write all output to stdout. Multiple input files will be concatenated")
+		out    = fs.String("o", "", "Write output to another file. Single input file only")
+		remove = fs.Bool("rm", false, "Delete source file(s) after success")
+		quiet  = fs.Bool("q", false, "Don't write any output to terminal, except errors")
+		bench  = fs.Int("bench", 0, "Run benchmark n times. No output will be written")
+		verify = fs.Bool("verify", false, "Verify files, but do not write output")
+		help   = fs.Bool("help", false, "Display help")
+	)
+	fs.Usage = func() {
+		w := fs.Output()
+		_, _ = fmt.Fprintln(w, `Compresses all files supplied as input separately.
+Output files are written as 'filename.ext`+minlzExt+`.
+By default output files will be overwritten.
+Use - as the only file name to read from stdin and write to stdout.
+
+Wildcards are accepted: testdir/*.txt will compress all files in testdir ending with .txt
+Directories can be wildcards as well. testdir/*/*.txt will match testdir/subdir/b.txt
+
+File names beginning with 'http://' and 'https://' will be downloaded and compressed.
+Only http response code 200 is accepted.
+
+Options:`)
+		fs.PrintDefaults()
+		fmt.Fprintf(w, "\nUsage: %v c [options] <input>\n", os.Args[0])
+	}
+	fs.Parse(args)
+	args = fs.Args()
+
+	sz, err := toSize(*blockSize)
+	exitErr(err)
+	pad, err := toSize(*padding)
+	exitErr(err)
+	// Bound-check sz/pad before any int(...) narrowing — toSize returns
+	// int64 from strconv.ParseInt; on 32-bit platforms an unchecked
+	// conversion would silently overflow. MinLZ caps both at MaxBlockSize.
+	if sz < 0 || sz > minlz.MaxBlockSize {
+		exitErr(fmt.Errorf("-bs out of range: must be 1B..%dB", minlz.MaxBlockSize))
+	}
+	if pad < 0 || pad > minlz.MaxBlockSize {
+		exitErr(fmt.Errorf("-pad out of range: must be 0..%dB", minlz.MaxBlockSize))
+	}
+	blockSizeInt := int(sz)
+	padInt := int(pad)
+	if *help {
+		fs.Usage()
+		os.Exit(0)
+	}
+	if len(args) == 0 || (*slower && *faster) {
+		fs.Usage()
+		os.Exit(1)
+	}
+	level := minlz.LevelBalanced
+	if *faster {
+		level = minlz.LevelFastest
+	}
+	if *slower {
+		level = minlz.LevelSmallest
+	}
+	if *ultra {
+		level = minlz.LevelUltra
+	}
+	if *superFast {
+		level = minlz.LevelSuperFast
+	}
+	if *nocomp {
+		level = minlz.LevelUncompressed
+	}
+	if *simdDelta && (*classic || level == minlz.LevelUncompressed || level == minlz.LevelSmallest || level == minlz.LevelUltra) {
+		exitErr(errors.New("-simd.delta cannot be used with -classic, -0, -3 or -ultra"))
+	}
+	if !*classic {
+		switch level {
+		case minlz.LevelSuperFast:
+			level = minlz.LevelSuperFastSIMD
+		case minlz.LevelFastest:
+			level = minlz.LevelFastestSIMD
+		case minlz.LevelBalanced:
+			level = minlz.LevelBalancedSIMD
+		case minlz.LevelSmallest:
+			level = minlz.LevelSmallestSIMD
+		case minlz.LevelUltra:
+			level = minlz.LevelUltraSIMD
+		}
+		if *simdDelta {
+			level |= minlz.LevelSIMDDelta
+		}
+	}
+	opts := []minlz.WriterOption{minlz.WriterBlockSize(blockSizeInt), minlz.WriterConcurrency(*cpu), minlz.WriterPadding(padInt), minlz.WriterLevel(level), minlz.WriterAddIndex(*index)}
+	if *searchTable {
+		pfx, err := searchPrefixBytes(*searchPfx, *searchPfxEsc)
+		exitErr(err)
+		if len(*searchPfxString) > 0 && len(pfx) > 0 {
+			exitErr(fmt.Errorf("cannot use -search.prefix with -search.prefixes or -search.prefixes.esc"))
+		}
+		if *searchLen < 1 || *searchLen > 8 {
+			exitErr(fmt.Errorf("search length must be between 1 and 8"))
+		}
+		if *searchMax < 1 || *searchMax > 100 {
+			exitErr(fmt.Errorf("search max must be between 1 and 100"))
+		}
+		if *searchLim < 1 || *searchLim > 100 {
+			exitErr(fmt.Errorf("search limit must be between 1 and 100"))
+		}
+		cfg := minlz.NewSearchTableConfig().WithMatchLen(*searchLen).WithMaxPopulation(*searchMax)
+		// With -search.extras > 0 we route -search.prefix to a long prefix
+		// (type 4) even if it is a single byte — extras only applies to type 4.
+		useLongPrefix := *searchExtras > 0
+		if len(*searchPfxString) > 0 {
+			if useLongPrefix || len(*searchPfxString) > 1 {
+				cfg = cfg.WithLongPrefix([]byte(*searchPfxString))
+			} else {
+				cfg = cfg.WithBytePrefix((*searchPfxString)[0])
+			}
+		} else if len(pfx) > 0 {
+			cfg = cfg.WithBytePrefix(pfx...)
+		}
+		if *searchExtras != 0 {
+			if *searchExtras < 0 || *searchExtras > 15 {
+				exitErr(fmt.Errorf("search extras must be 0-15"))
+			}
+			if *searchLen+*searchExtras > 16 {
+				exitErr(fmt.Errorf("matchLen+extras must be <= 16, got matchLen=%d extras=%d", *searchLen, *searchExtras))
+			}
+			if len(*searchPfxString) == 0 {
+				exitErr(fmt.Errorf("-search.extras requires -search.prefix"))
+			}
+			cfg = cfg.WithExtras(*searchExtras)
+		}
+		searchLimSet := false
+		searchCompSkipSet := false
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "search.lim":
+				searchLimSet = true
+			case "search.compress.skip":
+				searchCompSkipSet = true
+			}
+		})
+		if searchLimSet {
+			cfg = cfg.WithMaxReducedPopulation(*searchLim)
+		}
+		switch {
+		case *searchUncompressed && searchCompSkipSet:
+			exitErr(errors.New("-search.uncompressed conflicts with -search.compress.skip"))
+		case *searchUncompressed:
+			cfg = cfg.WithoutCompression()
+		case searchCompSkipSet:
+			cfg = cfg.WithCompression(minlz.CompressedSearchSkipPct(*searchCompSkip))
+		}
+		opts = append(opts, minlz.WriterSearchTable(cfg))
+	} else if *searchSidecar {
+		exitErr(errors.New("-search.sidecar requires -search"))
+	}
+	if *searchSidecar {
+		if *stdout {
+			exitErr(errors.New("-search.sidecar is incompatible with -c (stdout): nowhere to put the sidecar"))
+		}
+		if *bench > 0 {
+			exitErr(errors.New("-search.sidecar is incompatible with -bench"))
+		}
+	}
+	wr := minlz.NewWriter(nil, opts...)
+
+	// No args, use stdin/stdout
+	if len(args) == 1 && args[0] == "-" {
+		// Catch interrupt, so we don't exit at once.
+		// os.Stdin will return EOF, so we should be able to get everything.
+		signal.Notify(make(chan os.Signal, 1), os.Interrupt)
+		var dstFile, sideFile *os.File
+		var bw, sbw *bufio.Writer
+		if len(*out) == 0 {
+			if *searchSidecar {
+				exitErr(errors.New("-search.sidecar requires -o when reading stdin"))
+			}
+			wr.Reset(os.Stdout)
+		} else {
+			refuseStdin(*out)
+			if *searchSidecar {
+				refuseStdin(*out + minlzSidecarExt)
+			}
+			dstFile = createOutput(*out, os.ModePerm, *safe)
+			bw = bufio.NewWriterSize(dstFile, blockSizeInt*2)
+			wr.Reset(bw)
+			if *searchSidecar {
+				sideFile = createOutput(*out+minlzSidecarExt, os.ModePerm, *safe)
+				sbw = bufio.NewWriterSize(sideFile, 64<<10)
+				exitErr(wr.SetSidecar(sbw))
+			}
+		}
+		_, err = wr.ReadFrom(os.Stdin)
+		exitErr(err)
+		exitErr(wr.Close())
+		closeOutput(bw, dstFile, false)
+		closeOutput(sbw, sideFile, false)
+		return
+	}
+	var files []string
+
+	for _, pattern := range args {
+		if isHTTP(pattern) {
+			files = append(files, pattern)
+			continue
+		}
+		found, err := filepathx.Glob(pattern)
+		exitErr(err)
+		if len(found) == 0 {
+			exitErr(fmt.Errorf("unable to find file %v", pattern))
+		}
+		files = append(files, found...)
+	}
+
+	*quiet = *quiet || *stdout
+	if *bench > 0 {
+		err = runBench(files, block, quiet, err, bench, level, cpu, verify, wr)
+		return
+	}
+	ext := minlzExt
+	if *block {
+		ext = ".mzb"
+	}
+	if *out != "" && len(files) > 1 {
+		exitErr(errors.New("-out parameter can only be used with one input"))
+	}
+	streamOpts := streamCompressOpts{
+		recomp:        *recomp,
+		ext:           ext,
+		outFile:       *out,
+		quiet:         *quiet,
+		stdout:        *stdout,
+		remove:        *remove,
+		cpu:           *cpu,
+		safe:          *safe,
+		blockSize:     blockSizeInt,
+		verify:        *verify,
+		searchSidecar: *searchSidecar,
+		wr:            wr,
+	}
+	for _, filename := range files {
+		if *block {
+			processBlock(recomp, filename, ext, out, quiet, err, stdout, safe, level, verify, remove)
+		} else {
+			processStream(filename, streamOpts)
+		}
+	}
+}
+
+// streamCompressOpts is the configuration for processStream — fields are
+// populated once in mainCompress from CLI flags. blockSize is the
+// already-bound-checked max block size in bytes (≤ minlz.MaxBlockSize).
+type streamCompressOpts struct {
+	recomp        bool
+	ext           string
+	outFile       string
+	quiet         bool
+	stdout        bool
+	remove        bool
+	cpu           int
+	safe          bool
+	blockSize     int
+	verify        bool
+	searchSidecar bool
+	wr            *minlz.Writer
+}
+
+func processStream(filename string, o streamCompressOpts) {
+	var closeOnce sync.Once
+	outFileBase := filename
+	if o.recomp {
+		switch {
+		case strings.HasSuffix(outFileBase, minlzExt):
+			outFileBase = strings.TrimSuffix(outFileBase, minlzExt)
+		case strings.HasSuffix(outFileBase, s2Ext):
+			outFileBase = strings.TrimSuffix(outFileBase, s2Ext)
+		case strings.HasSuffix(outFileBase, snappyExt):
+			outFileBase = strings.TrimSuffix(outFileBase, snappyExt)
+		case strings.HasSuffix(outFileBase, ".snappy"):
+			outFileBase = strings.TrimSuffix(outFileBase, ".snappy")
+		}
+	}
+	dstFilename := cleanFileName(fmt.Sprintf("%s%s", outFileBase, o.ext))
+	if o.outFile != "" {
+		dstFilename = o.outFile
+	}
+	if !o.quiet {
+		fmt.Print("Compressing ", filename, " -> ", dstFilename)
+	}
+
+	sideName := dstFilename + minlzSidecarExt
+	if !o.stdout && o.searchSidecar && samePath(filename, sideName) {
+		exitErr(errors.New("sidecar output would overwrite the input"))
+	}
+	inPlace := !o.stdout && samePath(filename, dstFilename)
+	if inPlace {
+		if o.remove {
+			exitErr(errors.New("cannot remove when input = output"))
+		}
+		if o.safe {
+			exitErr(errors.New("destination file exists"))
+		}
+	}
+
+	// Input file.
+	file, _, mode := openFile(filename, false)
+	defer closeOnce.Do(func() { file.Close() })
+	src, err := readahead.NewReaderSize(file, o.cpu+1, 1<<20)
+	exitErr(err)
+	defer src.Close()
+	rc := &rCounter{
+		in: src,
+	}
+	if !o.quiet {
+		// We only need to count for printing
+		src = rc
+	}
+	if o.recomp {
+		dec := minlz.NewReader(src)
+		pr, pw := io.Pipe()
+		go func() {
+			_, err := dec.DecodeConcurrent(pw, o.cpu)
+			pw.CloseWithError(err)
+		}()
+		src = pr
+	}
+
+	var out io.Writer
+	var dstFile, sideFile *os.File
+	var bw, sbw *bufio.Writer
+	switch {
+	case o.stdout:
+		out = os.Stdout
+	case inPlace:
+		dstFile = createTemp(dstFilename, o.ext, mode)
+	default:
+		dstFile = createOutput(dstFilename, mode, o.safe)
+	}
+	if dstFile != nil {
+		bw = bufio.NewWriterSize(dstFile, o.blockSize*2)
+		out = bw
+	}
+	out, errFn := verifyTo(out, o.verify, o.quiet, o.cpu)
+	wc := wCounter{out: out}
+	start := time.Now()
+	o.wr.Reset(&wc)
+	defer o.wr.Close()
+	var sideCount *wCounter
+	if o.searchSidecar {
+		sideFile = createOutput(sideName, mode, o.safe)
+		sbw = bufio.NewWriterSize(sideFile, 64<<10)
+		sideCount = &wCounter{out: sbw}
+		exitErr(o.wr.SetSidecar(sideCount))
+	} else {
+		// Clear any sidecar from a previous file in batch mode.
+		exitErr(o.wr.SetSidecar(nil))
+	}
+	_, err = o.wr.ReadFrom(src)
+	exitErr(err)
+	err = o.wr.Close()
+
+	exitErr(err)
+	closeOutput(bw, dstFile, inPlace || o.remove)
+	closeOutput(sbw, sideFile, false)
+	if !o.quiet {
+		input := rc.n
+		elapsed := time.Since(start)
+		mbpersec := (float64(input) / 1e6) / (float64(elapsed) / (float64(time.Second)))
+		pct := float64(wc.n) * 100 / float64(input)
+		ratio := float64(input) / float64(wc.n)
+		fmt.Printf(" %d -> %d [%.02f%% %.03f:1]; %.01fMB/s\n", input, wc.n, pct, ratio, mbpersec)
+		if sideCount != nil {
+			sidePct := float64(sideCount.n) * 100 / float64(input)
+			fmt.Printf("Sidecar: %s %d bytes [%.03f%% of input]\n", sideName, sideCount.n, sidePct)
+		}
+	}
+	exitErr(errFn())
+	if inPlace {
+		// Windows can't rename over a file that is still open.
+		closeOnce.Do(func() { file.Close() })
+		exitErr(replaceFile(dstFile.Name(), dstFilename, mode))
+	}
+	outputs = nil
+	if o.remove {
+		closeOnce.Do(func() {
+			file.Close()
+			if !o.quiet {
+				fmt.Println("Removing", filename)
+			}
+			err := os.Remove(filename)
+			exitErr(err)
+		})
+	}
+}
+
+// createTemp creates a temp file beside name, to be renamed over it once complete.
+func createTemp(name, ext string, mode os.FileMode) *os.File {
+	if !mode.IsRegular() {
+		// The rename would replace a device or pipe with a regular file.
+		exitErr(errors.New("cannot write in place to a non-regular file"))
+	}
+	if runtime.GOOS == "windows" && mode&0o200 == 0 {
+		// replaceFile clears read-only on the file itself, so other names would lose it.
+		n, err := hardLinks(name)
+		exitErr(err)
+		if n > 1 {
+			exitErr(errors.New("cannot write in place to a read-only file with other hard links"))
+		}
+	}
+	f, err := os.CreateTemp(filepath.Dir(name), ".tmp-*"+ext)
+	exitErr(err)
+	outputs = append(outputs, f)
+	// CreateTemp makes it 0600; the renamed file should keep the input's mode.
+	exitErr(f.Chmod(mode.Perm()))
+	return f
+}
+
+// replaceFile renames tmp over dst, which has mode. Windows refuses to replace
+// a read-only file where Unix doesn't, so the attribute is lifted for the rename.
+func replaceFile(tmp, dst string, mode os.FileMode) error {
+	ro := runtime.GOOS == "windows" && mode&0o200 == 0
+	if ro {
+		if err := os.Chmod(dst, mode.Perm()|0o200); err != nil {
+			return err
+		}
+	}
+	err := os.Rename(tmp, dst)
+	if err != nil && ro {
+		os.Chmod(dst, mode.Perm())
+	}
+	return err
+}
+
+func processBlock(recomp *bool, filename string, ext string, outFile *string, quiet *bool, err error, stdout *bool, safe *bool, level int, verify *bool, remove *bool) {
+	if *recomp {
+		exitErr(errors.New("cannot recompress blocks (yet)"))
+	}
+	func() {
+		var closeOnce sync.Once
+		dstFilename := cleanFileName(fmt.Sprintf("%s%s", filename, ext))
+		if *outFile != "" {
+			dstFilename = *outFile
+		}
+		inPlace := !*stdout && samePath(filename, dstFilename)
+		if inPlace && *remove {
+			exitErr(errors.New("cannot remove when input = output"))
+		}
+		if inPlace && *safe {
+			exitErr(errors.New("destination file exists"))
+		}
+		if !*quiet {
+			fmt.Print("Compressing ", filename, " -> ", dstFilename)
+		}
+		// Input file.
+		file, size, mode := openFile(filename, false)
+		if size > minlz.MaxBlockSize {
+			exitErr(errors.New("maximum block size of 8MB exceeded"))
+		}
+		exitErr(err)
+		defer closeOnce.Do(func() { file.Close() })
+		inBytes, err := io.ReadAll(file)
+		exitErr(err)
+
+		var out io.Writer
+		var dstFile *os.File
+		switch {
+		case *stdout:
+			out = os.Stdout
+		case inPlace:
+			dstFile = createTemp(dstFilename, ext, mode)
+			out = dstFile
+		default:
+			dstFile = createOutput(dstFilename, mode, *safe)
+			out = dstFile
+		}
+		start := time.Now()
+		compressed, err := minlz.Encode(nil, inBytes, level)
+		exitErr(err)
+		_, err = out.Write(compressed)
+		exitErr(err)
+		closeOutput(nil, dstFile, inPlace || *remove)
+		if !*quiet {
+			elapsed := time.Since(start)
+			mbpersec := (float64(len(inBytes)) / 1e6) / (float64(elapsed) / (float64(time.Second)))
+			pct := float64(len(compressed)) * 100 / float64(len(inBytes))
+			ratio := float64(len(inBytes)) / float64(len(compressed))
+			fmt.Printf(" %d -> %d [%.02f%% %.03f:1]; %.01fMB/s\n", len(inBytes), len(compressed), pct, ratio, mbpersec)
+		}
+		if *verify {
+			got, err := minlz.Decode(make([]byte, 0, len(inBytes)), compressed)
+			exitErr(err)
+			if !bytes.Equal(got, inBytes) {
+				exitErr(fmt.Errorf("decoded content mismatch"))
+			}
+			if !*quiet {
+				fmt.Print("... Verified ok.")
+			}
+		}
+		if inPlace {
+			closeOnce.Do(func() { file.Close() })
+			exitErr(replaceFile(dstFile.Name(), dstFilename, mode))
+		}
+		outputs = nil
+		if *remove {
+			closeOnce.Do(func() {
+				file.Close()
+				if !*quiet {
+					fmt.Println("Removing", filename)
+				}
+				err := os.Remove(filename)
+				exitErr(err)
+			})
+		}
+	}()
+}
+
+func runBench(files []string, block *bool, quiet *bool, err error, bench *int, level int, cpu *int, verify *bool, wr *minlz.Writer) error {
+	debug.SetGCPercent(10)
+	dec := minlz.NewReader(nil)
+	for _, filename := range files {
+		if *block {
+			err = runBenchBlock(quiet, filename, err, bench, level, cpu, verify, wr)
+		} else {
+			err = runBenchStream(quiet, filename, err, bench, verify, wr, dec, cpu)
+		}
+	}
+	return err
+}
+
+func runBenchStream(quiet *bool, filename string, err error, bench *int, verify *bool, wr *minlz.Writer, dec *minlz.Reader, cpu *int) error {
+	if !*quiet {
+		fmt.Print("Reading ", filename, "...")
+	}
+
+	// Input file.
+	file, size, _ := openFile(filename, false)
+	b := make([]byte, size)
+	_, err = io.ReadFull(file, b)
+	exitErr(err)
+	file.Close()
+	var buf *bytes.Buffer
+	for i := 0; i < *bench; i++ {
+		w := io.Discard
+		// Verify with this buffer...
+		if *verify {
+			if buf == nil {
+				buf = bytes.NewBuffer(make([]byte, 0, len(b)+(len(b)>>8)))
+			}
+			buf.Reset()
+			w = buf
+		}
+		if i == 0 && false {
+			if !*quiet {
+				fmt.Print("\nPrewarm...")
+			}
+			start := time.Now()
+			wr.Reset(io.Discard)
+			for time.Since(start) < 3*time.Second {
+				exitErr(wr.EncodeBuffer(b))
+				exitErr(wr.Flush())
+			}
+			exitErr(wr.Close())
+			if !*quiet {
+				fmt.Printf("Done - %v", time.Since(start).Round(time.Millisecond))
+			}
+		}
+		wc := wCounter{out: w}
+		if !*quiet {
+			fmt.Print("\nCompressing...")
+		}
+		wr.Reset(&wc)
+		runtime.GC()
+		start := time.Now()
+		err := wr.EncodeBuffer(b)
+		exitErr(err)
+		err = wr.Close()
+		exitErr(err)
+		if !*quiet {
+			input := len(b)
+			elapsed := time.Since(start)
+			mbpersec := (float64(input) / 1e6) / (float64(elapsed) / (float64(time.Second)))
+			pct := float64(wc.n) * 100 / float64(input)
+			ms := elapsed.Round(time.Millisecond)
+			ratio := float64(input) / float64(wc.n)
+			fmt.Printf(" %d -> %d [%.02f%% %.03f:1]; %v, %.01fMB/s", input, wc.n, pct, ratio, ms, mbpersec)
+		}
+		if *verify {
+			runtime.GC()
+			var speedIdx int
+			if !*quiet {
+				fmt.Print("\nDecompressing.")
+				speedIdx = 14
+			}
+			allData := buf.Bytes()
+			start := time.Now()
+			dec.Reset(buf)
+			n, err := dec.DecodeConcurrent(io.Discard, *cpu)
+			exitErr(err)
+			if int(n) != len(b) {
+				exitErr(fmt.Errorf("unexpected size, want %d, got %d", len(b), n))
+			}
+			input := len(b)
+			elapsed := time.Since(start)
+			mbpersecConc := (float64(input) / 1e6) / (float64(elapsed) / (float64(time.Second)))
+			if !*quiet {
+				pct := float64(input) * 100 / float64(wc.n)
+				ratio := float64(input) / float64(wc.n)
+				ms := elapsed.Round(time.Millisecond)
+				str := fmt.Sprintf(" %d -> %d [%.02f%% 1:%.03f]; %v, %.01fMB/s", wc.n, n, pct, ratio, ms, mbpersecConc)
+				fmt.Print(str)
+				speedIdx += strings.IndexByte(str, ';') + 1
+			}
+
+			if *cpu > 1 {
+				type wrapper struct {
+					io.Reader
+				}
+				start = time.Now()
+				dec.Reset(bytes.NewBuffer(allData))
+
+				n, err = io.Copy(io.Discard, wrapper{Reader: dec})
+				exitErr(err)
+				if int(n) != len(b) {
+					exitErr(fmt.Errorf("unexpected size, want %d, got %d", len(b), n))
+				}
+				elapsed = time.Since(start)
+				mbpersecSingle := (float64(input) / 1e6) / (float64(elapsed) / (float64(time.Second)))
+				if !*quiet {
+					ms := elapsed.Round(time.Millisecond)
+					spacing := strings.Repeat(" ", speedIdx-13)
+					fmt.Printf("\n%s - 1 thread ; %v, %.01fMB/s (%.1fx)", spacing, ms, mbpersecSingle, mbpersecConc/mbpersecSingle)
+				}
+				dec.Reset(nil)
+			}
+
+		}
+	}
+	if !*quiet {
+		fmt.Println("")
+	}
+	wr.Close()
+	return err
+}
+
+func runBenchBlock(quiet *bool, filename string, err error, bench *int, level int, cpu *int, verify *bool, wr *minlz.Writer) error {
+	if !*quiet {
+		fmt.Print("Reading ", filename, "...")
+	}
+	// Input file.
+	file, size, _ := openFile(filename, false)
+	if size > minlz.MaxBlockSize {
+		exitErr(errors.New("maximum block size of 8MB exceeded"))
+	}
+	b := make([]byte, size)
+	_, err = io.ReadFull(file, b)
+	exitErr(err)
+	file.Close()
+
+	if !*quiet {
+		fmt.Print("\n\nCompressing block (1 thread)...\n")
+	}
+	mel := minlz.MaxEncodedLen(len(b))
+	compressed := make([]byte, mel)
+	var singleSpeed float64
+	runtime.GC()
+
+	start := time.Now()
+	end := time.Now().Add(time.Duration(*bench) * time.Second)
+	lastUpdate := start
+	var n int
+	for time.Now().Before(end) {
+		compressed, err = minlz.Encode(compressed, b, level)
+		exitErr(err)
+
+		n++
+		if !*quiet && time.Since(lastUpdate) > time.Second/6 {
+			input := float64(len(b)) * float64(n)
+			output := float64(len(compressed)) * float64(n)
+			elapsed := time.Since(start)
+			singleSpeed = (input / 1e6) / (float64(elapsed) / (float64(time.Second)))
+			pct := output * 100 / input
+			ratio := input / output
+			ms := elapsed.Round(time.Millisecond)
+			fmt.Printf(" * %d -> %d bytes [%.02f%% %.03f:1]; %v, %.01fMB/s           \r", len(b), len(compressed), pct, ratio, ms, singleSpeed)
+			lastUpdate = time.Now()
+		}
+	}
+	runtime.GC()
+	if *cpu > 1 {
+		if !*quiet {
+			fmt.Printf("\n\nCompressing block (%d threads)...\n", *cpu)
+		}
+		var n atomic.Int64
+		var wg sync.WaitGroup
+		dsts := make([]byte, *cpu*mel)
+		start := time.Now()
+		end := time.Now().Add(time.Duration(*bench) * time.Second)
+		wg.Add(*cpu)
+		for i := 0; i < *cpu; i++ {
+			go func(i int) {
+				compressed := dsts[i*mel : i*mel+mel : i*mel+mel]
+				defer wg.Done()
+				for time.Now().Before(end) {
+					compressed, err = minlz.Encode(compressed, b, level)
+					exitErr(err)
+					n.Add(1)
+				}
+			}(i)
+		}
+		for !*quiet && time.Now().Before(end) {
+			input := float64(len(b)) * float64(n.Load())
+			output := float64(len(compressed)) * float64(n.Load())
+			elapsed := time.Since(start)
+			mbpersec := (input / 1e6) / (float64(elapsed) / (float64(time.Second)))
+			scale := mbpersec / singleSpeed
+			pct := output * 100 / input
+			ratio := input / output
+			ms := elapsed.Round(time.Millisecond)
+			fmt.Printf(" * %d -> %d bytes [%.02f%% %.03f:1]; %v, %.01fMB/s (%.1fx)          \r", len(b), len(compressed), pct, ratio, ms, mbpersec, scale)
+			time.Sleep(time.Second / 6)
+		}
+		wg.Wait()
+		runtime.GC()
+	}
+	if *verify {
+		compressed, err := minlz.Encode(nil, b, level)
+		exitErr(err)
+		if !*quiet {
+			fmt.Print("\n\nDecompressing block (1 thread)...\n")
+		}
+		start := time.Now()
+		end := time.Now().Add(time.Duration(*bench) * time.Second)
+		lastUpdate := start
+		decomp := make([]byte, 0, len(b))
+		n = 0
+		for time.Now().Before(end) {
+			decomp, err = minlz.Decode(decomp, compressed)
+			exitErr(err)
+			if len(decomp) != len(b) {
+				exitErr(fmt.Errorf("unexpected size, want %d, got %d", len(b), len(decomp)))
+			}
+			n++
+			if !*quiet && time.Since(lastUpdate) > time.Second/6 {
+				input := float64(len(b)) * float64(n)
+				output := float64(len(compressed)) * float64(n)
+				elapsed := time.Since(start)
+				singleSpeed = (input / 1e6) / (float64(elapsed) / (float64(time.Second)))
+				pct := input * 100 / output
+				ratio := input / output
+				ms := elapsed.Round(time.Millisecond)
+				fmt.Printf(" * %d -> %d bytes [%.02f%% 1:%.03f]; %v, %.01fMB/s               \r", len(compressed), len(decomp), pct, ratio, ms, singleSpeed)
+				lastUpdate = time.Now()
+			}
+		}
+		if *cpu > 1 {
+			if !*quiet {
+				fmt.Printf("\n\nDecompressing block (%d threads)...\n", *cpu)
+			}
+			dsts := make([]byte, 0, *cpu*len(b))
+
+			var n atomic.Int64
+			var wg sync.WaitGroup
+			start := time.Now()
+			end := time.Now().Add(time.Duration(*bench) * time.Second)
+			wg.Add(*cpu)
+			for i := 0; i < *cpu; i++ {
+				go func(i int) {
+					decomp := dsts[i*len(b) : i*len(b)+len(b) : i*len(b)+len(b)]
+					defer wg.Done()
+					for time.Now().Before(end) {
+						decomp, err = minlz.Decode(decomp, compressed)
+						exitErr(err)
+						if len(decomp) != len(b) {
+							exitErr(fmt.Errorf("unexpected size, want %d, got %d", len(b), len(decomp)))
+						}
+						n.Add(1)
+					}
+				}(i)
+			}
+			for !*quiet && time.Now().Before(end) {
+				input := float64(len(b)) * float64(n.Load())
+				output := float64(len(compressed)) * float64(n.Load())
+				elapsed := time.Since(start)
+				mbpersec := (input / 1e6) / (float64(elapsed) / (float64(time.Second)))
+				scale := mbpersec / singleSpeed
+				pct := input * 100 / output
+				ratio := input / output
+				ms := elapsed.Round(time.Millisecond)
+				fmt.Printf(" * %d -> %d bytes [%.02f%% 1:%.03f]; %v, %.01fMB/s (%.1fx)          \r", len(b), len(compressed), pct, ratio, ms, mbpersec, scale)
+				time.Sleep(time.Second / 6)
+			}
+			wg.Wait()
+			runtime.GC()
+		}
+	}
+	if !*quiet {
+		fmt.Println("")
+	}
+	wr.Close()
+	return err
+}
+
+func verifyTo(w io.Writer, verify, quiet bool, cpu int) (io.Writer, func() error) {
+	if !verify {
+		return w, func() error {
+			return nil
+		}
+	}
+	pr, pw := io.Pipe()
+	writer := io.MultiWriter(w, pw)
+	var wg sync.WaitGroup
+	var err error
+	wg.Go(func() {
+		r := minlz.NewReader(pr)
+		_, err = r.DecodeConcurrent(io.Discard, cpu)
+		pr.CloseWithError(fmt.Errorf("verify: %w", err))
+	})
+	return writer, func() error {
+		pw.Close()
+		wg.Wait()
+		if err == nil {
+			if !quiet {
+				fmt.Print("... Verified ok.")
+			}
+		}
+		return err
+	}
+}
