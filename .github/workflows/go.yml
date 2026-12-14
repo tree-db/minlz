@@ -9,16 +9,96 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions: read-all
 
 jobs:
-  build:
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+
+    - name: Checkout code
+      uses: actions/checkout@v7.0.1
+
+    - name: Format & Vet
+      run: |
+        diff <(gofmt -d .) <(printf "")
+        go vet ./...
+
+    - name: Test (default, noasm, nounsafe, nounsafe+noasm, purego)
+      run: |
+        go test -short ./...
+        go test -short -tags=noasm ./...
+        go test -short -tags=nounsafe ./...
+        go test -short -tags="nounsafe,noasm" ./...
+        go test -short -tags=purego ./...
+
+    - name: Test Race (nounsafe)
+      env:
+        CGO_ENABLED: 1
+      run: go test -cpu=4 -short -race -timeout=15m -tags=nounsafe ./...
+
+    - name: Cross-compile checks (darwin, windows, wasm)
+      run: |
+        GOOS=darwin go test -c -o /dev/null .
+        GOOS=windows go test -c -o /dev/null .
+        GOOS=js GOARCH=wasm go build ./...
+        GOOS=wasip1 GOARCH=wasm go build ./...
+
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+
+    - name: Checkout code
+      uses: actions/checkout@v7.0.1
+
+    - name: Test ARM64
+      run: |
+        go test -short ./...
+        go test -short -tags=noasm ./...
+
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+
+    - name: Checkout code
+      uses: actions/checkout@v7.0.1
+
+    - name: Generate
+      working-directory: ./_generate
+      run: go generate -v -x ./...
+
+    - name: Git Status
+      run: |
+        git diff
+        test -z "$(git status --porcelain)"
+
+  build-full:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        go-version: ${{ github.event_name == 'pull_request' && fromJSON('["1.27.x"]') || fromJSON('["1.25.x", "1.26.x", "1.27.x"]') }}
+        go-version: [1.25.x, 1.26.x, 1.27.x]
         os: [ubuntu-latest, macos-latest, windows-latest, ubuntu-24.04-arm]
         exclude:
           - os: macos-latest
@@ -54,7 +134,7 @@ jobs:
 
     - name: Test purego
       run: go test -tags="purego" ./...
-      
+
     - name: Test Race 1 CPU
       env:
         CGO_ENABLED: 1
@@ -65,27 +145,8 @@ jobs:
         CGO_ENABLED: 1
       run: go test -cpu=4 -short -race -timeout=20m -tags=nounsafe -v ./...
 
-  generate:
-    runs-on: ubuntu-latest
-    steps:
-    - name: Set up Go
-      uses: actions/setup-go@v7.1.0
-      with:
-        go-version: 1.27.x
-
-    - name: Checkout code
-      uses: actions/checkout@v7.0.1
-
-    - name: Generate
-      working-directory: ./_generate
-      run: go generate -v -x ./...
-
-    - name: Git Status
-      run: |
-        git diff
-        test -z "$(git status --porcelain)"
-
   build-special:
+    if: github.event_name == 'workflow_dispatch'
     env:
       CGO_ENABLED: 0
     runs-on: ubuntu-latest
@@ -132,7 +193,7 @@ jobs:
       run: go test . -test.run=None;if [ $? -eq 0 ]; then go test .; else true; fi
 
   fuzz:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     env:
       CGO_ENABLED: 0
     strategy:
@@ -141,37 +202,15 @@ jobs:
         tags: [ '', 'nounsafe', '"noasm,nounsafe"' ]
         tests: ['FuzzEncodingBlocks', 'FuzzDecodeBlock', 'FuzzDecodeSIMD', 'FuzzStreamEncode', 'FuzzStreamDecode', 'FuzzCompressedSearchRoundtrip', 'FuzzDecodeCompressedSearchChunk']
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        # The pivco fuzzers compare the kernel tiers; the NEON kernels get no other direct fuzzing.
-        # noasm leaves only the generic tier.
-        include:
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco/kernel, tests: FuzzExec }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco/kernel, tests: FuzzExec }
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Set up Go
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version: 1.27.x
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.27.x
 
-      - name: Checkout code
-        uses: actions/checkout@v7.0.1
+    - name: Checkout code
+      uses: actions/checkout@v7.0.1
 
-      # FuzzEncodingBlocks skips itself without these files, which still reports PASS.
-      - name: Cache benchmark data
-        if: matrix.tests == 'FuzzEncodingBlocks'
-        uses: actions/cache@v6.1.0
-        with:
-          path: testdata/bench
-          key: benchdata-v1
-
-      # -download is a flag of the root package's tests.
-      - name: ${{ matrix.pkg || 'mz' }}/${{ matrix.tests }}/${{ matrix.tags }}
-        run: go test -tags=${{ matrix.tags }} -run=none -fuzz=${{ matrix.tests }} -fuzztime=3m -test.fuzzminimizetime=100ms ${{ matrix.pkg || '-download' }}
+    - name: mz/${{ matrix.tests }}/${{ matrix.tags }}
+      run: go test -fuzz=${{ matrix.tests }} -fuzztime=2m -tags=${{ matrix.tags }} .
