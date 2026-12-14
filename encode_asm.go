@@ -290,6 +290,85 @@ func encodeBlockBetter(dst, src []byte) (d int) {
 	return 0
 }
 
+func (be *BlockEncoder) asmTable(n int) []byte {
+	if cap(be.asmTab) < n {
+		be.asmTab = make([]byte, n)
+	}
+	t := be.asmTab[:n]
+	clear(t)
+	race.WriteSlice(t)
+	return t
+}
+
+func (be *BlockEncoder) encodeBlockFast(dst, src []byte) int {
+	race.ReadSlice(src)
+	race.WriteSlice(dst)
+
+	switch {
+	case len(src) > 2<<20:
+		return encodeFastBlockAsm(dst, src, (*[65536]byte)(be.asmTable(65536)), 0, 1)
+	case len(src) > 512<<10:
+		return encodeFastBlockAsm2MB(dst, src, (*[32768]byte)(be.asmTable(32768)), 0, 1)
+	case len(src) > 64<<10:
+		return encodeFastBlockAsm512K(dst, src, (*[32768]byte)(be.asmTable(32768)), 0, 1)
+	case len(src) > 16<<10:
+		return encodeFastBlockAsm64K(dst, src, (*[8192]byte)(be.asmTable(8192)), 0, 1)
+	case len(src) > 4<<10:
+		return encodeFastBlockAsm16K(dst, src, (*[4096]byte)(be.asmTable(4096)), 0, 1)
+	case len(src) > 1<<10:
+		return encodeFastBlockAsm4K(dst, src, (*[2048]byte)(be.asmTable(2048)), 0, 1)
+	case len(src) > 32:
+		return encodeFastBlockAsm1K(dst, src, (*[1024]byte)(be.asmTable(1024)), 0, 1)
+	}
+	return 0
+}
+
+func (be *BlockEncoder) encodeBlock(dst, src []byte) int {
+	race.ReadSlice(src)
+	race.WriteSlice(dst)
+
+	switch {
+	case len(src) > 2<<20:
+		return encodeBlockAsm(dst, src, (*[131072]byte)(be.asmTable(131072)), 0, 1)
+	case len(src) > 512<<10:
+		return encodeBlockAsm2MB(dst, src, (*[131072]byte)(be.asmTable(131072)), 0, 1)
+	case len(src) > 64<<10:
+		return encodeBlockAsm512K(dst, src, (*[65536]byte)(be.asmTable(65536)), 0, 1)
+	case len(src) > 16<<10:
+		return encodeBlockAsm64K(dst, src, (*[16384]byte)(be.asmTable(16384)), 0, 1)
+	case len(src) > 4<<10:
+		return encodeBlockAsm16K(dst, src, (*[8192]byte)(be.asmTable(8192)), 0, 1)
+	case len(src) > 1<<10:
+		return encodeBlockAsm4K(dst, src, (*[2048]byte)(be.asmTable(2048)), 0, 1)
+	case len(src) > minNonLiteralBlockSize:
+		return encodeBlockAsm1K(dst, src, (*[1024]byte)(be.asmTable(1024)), 0, 1)
+	}
+	return 0
+}
+
+func (be *BlockEncoder) encodeBlockBetter(dst, src []byte) int {
+	race.ReadSlice(src)
+	race.WriteSlice(dst)
+
+	switch {
+	case len(src) > 2<<20:
+		return encodeBetterBlockAsm(dst, src, (*[589824]byte)(be.asmTable(589824)), 0, 1)
+	case len(src) > 512<<10:
+		return encodeBetterBlockAsm2MB(dst, src, (*[589824]byte)(be.asmTable(589824)), 0, 1)
+	case len(src) > 64<<10:
+		return encodeBetterBlockAsm512K(dst, src, (*[294912]byte)(be.asmTable(294912)), 0, 1)
+	case len(src) > 16<<10:
+		return encodeBetterBlockAsm64K(dst, src, (*[73728]byte)(be.asmTable(73728)), 0, 1)
+	case len(src) > 4<<10:
+		return encodeBetterBlockAsm16K(dst, src, (*[36864]byte)(be.asmTable(36864)), 0, 1)
+	case len(src) > 1<<10:
+		return encodeBetterBlockAsm4K(dst, src, (*[10240]byte)(be.asmTable(10240)), 0, 1)
+	case len(src) > minNonLiteralBlockSize:
+		return encodeBetterBlockAsm1K(dst, src, (*[4608]byte)(be.asmTable(4608)), 0, 1)
+	}
+	return 0
+}
+
 // encodeBlockFast encodes the block after the content in buf with encodeBlockFast.
 // The size class follows buf. The smallest block is that of encodeBlockFast.
 func (d *Dict) encodeBlockFast(dst, buf []byte) int {
@@ -474,6 +553,25 @@ var simdAsmHook func(e *simdEncoder, r int)
 // parseAsm parses src with assembly parser k and a cleared table. It codes the chunks that the parser fills,
 // and adds the operations that the parser leaves to the emitters.
 func (e *simdEncoder) parseAsm(src []byte, k int) {
+	if e.ownTab {
+		var n int
+		switch k {
+		case simdAsmFast, simdAsmBlock64K:
+			n = 32 << 10
+		case simdAsmBlock:
+			n = 128 << 10
+		case simdAsmBetter:
+			n = 576 << 10
+		case simdAsmFast64K:
+			n = 16 << 10
+		case simdAsmBetter64K:
+			n = 144 << 10
+		default:
+			return
+		}
+		e.runAsm(src, k, e.asmTable(n))
+		return
+	}
 	switch k {
 	case simdAsmFast:
 		t := simdAsmTable[[32 << 10]byte](&encFastPools[0])

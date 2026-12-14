@@ -75,6 +75,36 @@ func encodeBlockBetter(dst, src []byte) (d int) {
 	return encodeBlockBetterGo(dst, src, nil, nil, 0, 1)
 }
 
+func (be *BlockEncoder) encodeBlockFast(dst, src []byte) int {
+	if len(src) < minNonLiteralBlockSize {
+		return 0
+	}
+	if len(src) <= 65536 {
+		return encodeFastBlockGo64K(dst, src, (*[1 << 12]uint16)(be.ownU16(0, 1<<12)), 0, 1)
+	}
+	return encodeFastBlockGo(dst, src, (*[1 << 13]uint32)(be.ownU32(0, 1<<13)), 0, 1)
+}
+
+func (be *BlockEncoder) encodeBlock(dst, src []byte) int {
+	if len(src) < minNonLiteralBlockSize {
+		return 0
+	}
+	if len(src) <= 65536 {
+		return encodeBlockGo64K(dst, src, (*[1 << 13]uint16)(be.ownU16(0, 1<<13)), 0, 1)
+	}
+	return encodeBlockGo(dst, src, (*[1 << 15]uint32)(be.ownU32(0, 1<<15)), 0, 1)
+}
+
+func (be *BlockEncoder) encodeBlockBetter(dst, src []byte) int {
+	if len(src) < minNonLiteralBlockSize {
+		return 0
+	}
+	if len(src) <= 64<<10 {
+		return encodeBlockBetterGo64K(dst, src, (*[1 << 15]uint16)(be.ownU16(0, 1<<15)), (*[1 << 12]uint16)(be.ownU16(1, 1<<12)), 0, 1)
+	}
+	return encodeBlockBetterGo(dst, src, (*[1 << 17]uint32)(be.ownU32(0, 1<<17)), (*[1 << 14]uint32)(be.ownU32(1, 1<<14)), 0, 1)
+}
+
 // The encoders of blocks after the content of a dictionary in buf.
 
 func (d *Dict) encodeBlockFast(dst, buf []byte) int   { return d.encodeFastGo(dst, buf) }

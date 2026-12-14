@@ -159,6 +159,40 @@ type simdEncoder struct {
 	tmp                     [2]simdTable
 	hist                    [256]uint64
 	sample                  [4096]byte
+
+	// Owned reusable scratch tables when ownTab is true (used by BlockEncoder).
+	// Appended at the end of simdEncoder so simdStreams offsets stay unchanged.
+	ownTab bool
+	asmTab []byte
+	goU32  [2][]uint32
+	goU16  [2][]uint16
+}
+
+func (e *simdEncoder) asmTable(n int) []byte {
+	if cap(e.asmTab) < n {
+		e.asmTab = make([]byte, n)
+	}
+	t := e.asmTab[:n]
+	clear(t)
+	return t
+}
+
+func (e *simdEncoder) ownU32(idx, n int) []uint32 {
+	if cap(e.goU32[idx]) < n {
+		e.goU32[idx] = make([]uint32, n)
+	}
+	s := e.goU32[idx][:n]
+	clear(s)
+	return s
+}
+
+func (e *simdEncoder) ownU16(idx, n int) []uint16 {
+	if cap(e.goU16[idx]) < n {
+		e.goU16[idx] = make([]uint16, n)
+	}
+	s := e.goU16[idx][:n]
+	clear(s)
+	return s
 }
 
 var simdEncoders sync.Pool
@@ -180,6 +214,14 @@ func encodeBlockSIMDDict(dst, src []byte, level int, d *Dict, sink *dictSink) in
 	if e == nil {
 		e = new(simdEncoder)
 	}
+	n := e.encodeBlock(dst, src, level, d, sink)
+	simdEncoders.Put(e)
+	return n
+}
+
+// encodeBlock encodes src to dst as a SIMD block without its indicator byte, and returns its size.
+// Transient references are cleared before returning so e can be safely retained or pooled.
+func (e *simdEncoder) encodeBlock(dst, src []byte, level int, d *Dict, sink *dictSink) int {
 	block := src
 	if d != nil {
 		block = src[len(d.content):]
@@ -200,9 +242,8 @@ func encodeBlockSIMDDict(dst, src []byte, level int, d *Dict, sink *dictSink) in
 		}
 		e.ultraLong = false
 	}
-	// Don't keep the buffers or the dictionary alive in the pool.
+	// Don't keep the buffers or the dictionary alive.
 	e.src, e.tail, e.out, e.dict, e.chains, e.keys, e.sink = nil, nil, nil, nil, nil, 0, nil
-	simdEncoders.Put(e)
 	return n
 }
 
@@ -310,11 +351,19 @@ func (e *simdEncoder) parse(src []byte, level int) {
 		case asm && len(src) <= 64<<10:
 			e.parseAsm(src, simdAsmFast64K)
 		case len(src) <= 64<<10:
-			e.encodeFastBlockGo64K(src, nil)
+			var tab *[1 << 13]uint16
+			if e.ownTab {
+				tab = (*[1 << 13]uint16)(e.ownU16(0, 1<<13))
+			}
+			e.encodeFastBlockGo64K(src, tab)
 		case asm:
 			e.parseAsm(src, simdAsmFast)
 		default:
-			e.encodeFastBlockGo(src, nil)
+			var tab *[1 << 13]uint32
+			if e.ownTab {
+				tab = (*[1 << 13]uint32)(e.ownU32(0, 1<<13))
+			}
+			e.encodeFastBlockGo(src, tab)
 		}
 	case LevelFastestSIMD:
 		e.fastCode, e.litSave = 4096, 5
@@ -327,11 +376,19 @@ func (e *simdEncoder) parse(src []byte, level int) {
 		case asm && len(src) <= 64<<10:
 			e.parseAsm(src, simdAsmBlock64K)
 		case len(src) <= 64<<10:
-			e.encodeBlockGo64K(src, nil)
+			var tab *[1 << 14]uint16
+			if e.ownTab {
+				tab = (*[1 << 14]uint16)(e.ownU16(0, 1<<14))
+			}
+			e.encodeBlockGo64K(src, tab)
 		case asm:
 			e.parseAsm(src, simdAsmBlock)
 		default:
-			e.encodeBlockGo(src, nil)
+			var tab *[1 << 15]uint32
+			if e.ownTab {
+				tab = (*[1 << 15]uint32)(e.ownU32(0, 1<<15))
+			}
+			e.encodeBlockGo(src, tab)
 		}
 	case LevelBalancedSIMD:
 		e.reset(src, delta, n>>5)
@@ -343,11 +400,23 @@ func (e *simdEncoder) parse(src []byte, level int) {
 		case asm && len(src) <= 64<<10:
 			e.parseAsm(src, simdAsmBetter64K)
 		case len(src) <= 64<<10:
-			e.encodeBlockBetterGo64K(src, nil, nil)
+			var lTab *[1 << 16]uint16
+			var sTab *[1 << 13]uint16
+			if e.ownTab {
+				lTab = (*[1 << 16]uint16)(e.ownU16(0, 1<<16))
+				sTab = (*[1 << 13]uint16)(e.ownU16(1, 1<<13))
+			}
+			e.encodeBlockBetterGo64K(src, lTab, sTab)
 		case asm:
 			e.parseAsm(src, simdAsmBetter)
 		default:
-			e.encodeBlockBetterGo(src, nil, nil)
+			var lTab *[1 << 17]uint32
+			var sTab *[1 << 14]uint32
+			if e.ownTab {
+				lTab = (*[1 << 17]uint32)(e.ownU32(0, 1<<17))
+				sTab = (*[1 << 14]uint32)(e.ownU32(1, 1<<14))
+			}
+			e.encodeBlockBetterGo(src, lTab, sTab)
 		}
 	case LevelUltraSIMD:
 		e.reset(src, 256, 0)
@@ -447,7 +516,22 @@ func (e *simdEncoder) reset(src []byte, deltaDiv, save int) {
 		size += n
 	}
 	if cap(e.buf) < size {
-		e.buf = make([]byte, size)
+		maxBuf := MaxBlockSize
+		if deltaDiv > 0 {
+			maxBuf *= 2
+		}
+		const align = 64 << 10
+		want := size + size/8
+		if rem := want % align; rem != 0 {
+			want += align - rem
+		}
+		if want > maxBuf {
+			want = maxBuf
+		}
+		if want < size {
+			want = size
+		}
+		e.buf = make([]byte, want)
 	}
 	e.lits, e.dlits = e.buf[:n], e.buf[n:size]
 	if deltaDiv < 0 {
@@ -459,11 +543,14 @@ func (e *simdEncoder) reset(src []byte, deltaDiv, save int) {
 	// Each chunk can switch between plain and delta literals, which starts a literal block.
 	chunks := n/2/simdChunkOps + 2
 	parts := n/pivco.MaxBlockSize + chunks + 2
-	if cap(e.chunkRecs) < chunks*simdRecordMax {
-		e.chunkRecs, e.switches = make([]byte, 0, chunks*simdRecordMax), make([]int, 0, chunks+2)
+	if want := chunks * simdRecordMax; cap(e.chunkRecs) < want {
+		e.chunkRecs = make([]byte, 0, want+want/4)
 	}
-	if cap(e.litRecs) < parts*(3+128) {
-		e.litRecs = make([]byte, 0, parts*(3+128))
+	if want := chunks + 2; cap(e.switches) < want {
+		e.switches = make([]int, 0, want+want/4)
+	}
+	if want := parts * (3 + 128); cap(e.litRecs) < want {
+		e.litRecs = make([]byte, 0, want+want/4)
 	}
 	e.chunkRecs, e.switches, e.tokTabs = e.chunkRecs[:0], e.switches[:0], e.tokTabs[:0]
 	e.nTok, e.nLL, e.nOffc, e.nEsc, e.nRaw, e.nLits, e.chunks, e.ents = 0, 0, 0, 0, 0, 0, 0, 0
