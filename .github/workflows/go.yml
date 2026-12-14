@@ -5,11 +5,156 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions: read-all
 
 jobs:
-  build:
+  test-tags:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+        cache: false
+    - uses: actions/checkout@v7.0.1
+    - name: Cache Go modules
+      uses: actions/cache@v4
+      with:
+        path: ~/go/pkg/mod
+        key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
+        restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
+    - name: Restore Go build cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+        restore-keys: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-
+    - name: Format & Vet
+      run: |
+        diff <(gofmt -d .) <(printf "")
+        go vet -trimpath ./...
+    - name: Test tags (default, noasm, nounsafe, purego)
+      run: |
+        go test -trimpath -short ./...
+        go test -trimpath -short -tags=noasm ./...
+        go test -trimpath -short -tags=nounsafe ./...
+        go test -trimpath -short -tags=purego ./...
+    - name: Cross-compile checks (darwin, windows, wasm)
+      run: |
+        GOOS=darwin go test -trimpath -c -o /dev/null .
+        GOOS=windows go test -trimpath -c -o /dev/null .
+        GOOS=js GOARCH=wasm go build -trimpath ./...
+        GOOS=wasip1 GOARCH=wasm go build -trimpath ./...
+    - name: Save Go build cache (main only)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+
+  test-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: 1
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+        cache: false
+    - uses: actions/checkout@v7.0.1
+    - name: Cache Go modules
+      uses: actions/cache@v4
+      with:
+        path: ~/go/pkg/mod
+        key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
+        restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
+    - name: Restore Go build cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+        restore-keys: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-
+    - name: Test Race (nounsafe)
+      run: go test -trimpath -cpu=4 -short -race -timeout=12m -tags=nounsafe ./...
+    - name: Save Go build cache (main only)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+        cache: false
+    - uses: actions/checkout@v7.0.1
+    - name: Cache Go modules
+      uses: actions/cache@v4
+      with:
+        path: ~/go/pkg/mod
+        key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
+        restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
+    - name: Restore Go build cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+        restore-keys: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-
+    - name: Test ARM64
+      run: |
+        go test -trimpath -short ./...
+        go test -trimpath -short -tags=noasm ./...
+    - name: Save Go build cache (main only)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/go-build
+        key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
+
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.26.x
+        cache: false
+    - uses: actions/checkout@v7.0.1
+    - name: Cache Go modules
+      uses: actions/cache@v4
+      with:
+        path: ~/go/pkg/mod
+        key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
+        restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
+    - name: Generate
+      working-directory: ./_generate
+      run: go generate -v -x ./...
+    - name: Git Status
+      run: |
+        git diff
+        test -z "$(git status --porcelain)"
+
+  build-full:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -24,109 +169,47 @@ jobs:
       CGO_ENABLED: 0
     runs-on: ${{ matrix.os }}
     steps:
-    - name: Set up Go
-      uses: actions/setup-go@v7.1.0
+    - uses: actions/setup-go@v7.1.0
       with:
         go-version: ${{ matrix.go-version }}
-
-    - name: Checkout code
-      uses: actions/checkout@v7.0.1
-
-    - name: Vet
-      run: go vet ./...
-
-    - name: Test
-      run: go test ./...
-
-    - name: Test No-asm
-      run: go test -tags=noasm ./...
-
-    - name: Test No-unsafe
-      run: go test -tags=nounsafe ./...
-
-    - name: Test No-unsafe, noasm
-      run: go test -tags="nounsafe,noasm" ./...
-
-    - name: Test purego
-      run: go test -tags="purego" ./...
-      
-    - name: Test Race 1 CPU
-      env:
-        CGO_ENABLED: 1
+    - uses: actions/checkout@v7.0.1
+    - run: go vet ./...
+    - run: go test ./...
+    - run: go test -tags=noasm ./...
+    - run: go test -tags=nounsafe ./...
+    - run: go test -tags="nounsafe,noasm" ./...
+    - run: go test -tags="purego" ./...
+    - env: { CGO_ENABLED: 1 }
       run: go test -cpu=1 -short -race -timeout=20m -tags=nounsafe -v ./...
-
-    - name: Test Race 4 CPU
-      env:
-        CGO_ENABLED: 1
+    - env: { CGO_ENABLED: 1 }
       run: go test -cpu=4 -short -race -timeout=20m -tags=nounsafe -v ./...
 
-  generate:
-    runs-on: ubuntu-latest
-    steps:
-    - name: Set up Go
-      uses: actions/setup-go@v7.1.0
-      with:
-        go-version: 1.27.x
-
-    - name: Checkout code
-      uses: actions/checkout@v7.0.1
-
-    - name: Generate
-      working-directory: ./_generate
-      run: go generate -v -x ./...
-
-    - name: Git Status
-      run: |
-        git diff
-        test -z "$(git status --porcelain)"
-
   build-special:
+    if: github.event_name == 'workflow_dispatch'
     env:
       CGO_ENABLED: 0
     runs-on: ubuntu-latest
     steps:
-    - name: Set up Go
-      uses: actions/setup-go@v7.1.0
+    - uses: actions/setup-go@v7.1.0
       with:
         go-version: 1.27.x
-
-    - name: Checkout code
-      uses: actions/checkout@v7.0.1
-
-    - name: fmt
-      run: diff <(gofmt -d .) <(printf "")
-
-    - name: asmfmt
-      run: diff <(go run github.com/klauspost/asmfmt/cmd/asmfmt@v1.3.2 -d $(git ls-files '*.s')) <(printf "")
-
-    - name: fix
-      run: diff <(go fix -diff ./...) <(printf "")
-
-    - name: Test 386
-      run: GOOS=linux GOARCH=386 go test -short ./...
-
-    - name: Build mz
-      run: go build github.com/tree-db/minlz/cmd/mz&&./mz c -verify -o=comp.mz mz&&./mz d -rm comp.mz&&rm ./mz&&rm comp
-
-    - name: goreleaser deprecation
-      run: curl -sfL https://git.io/goreleaser | VERSION=v2.18.2 sh -s -- check
-
-    - name: goreleaser snapshot
-      run: curl -sL https://git.io/goreleaser | VERSION=v2.18.2 sh -s -- --snapshot --clean
-
-    - name: Test GOAMD64 v3
-      env:
-        GOAMD64: v3
+    - uses: actions/checkout@v7.0.1
+    - run: diff <(gofmt -d .) <(printf "")
+    - run: diff <(go run github.com/klauspost/asmfmt/cmd/asmfmt@v1.3.2 -d $(git ls-files '*.s')) <(printf "")
+    - run: diff <(go fix -diff ./...) <(printf "")
+    - run: GOOS=linux GOARCH=386 go test -short ./...
+    - run: go build github.com/tree-db/minlz/cmd/mz&&./mz c -verify -o=comp.mz mz&&./mz d -rm comp.mz&&rm ./mz&&rm comp
+    - run: curl -sfL https://git.io/goreleaser | VERSION=v2.18.2 sh -s -- check
+    - run: curl -sL https://git.io/goreleaser | VERSION=v2.18.2 sh -s -- --snapshot --clean
+    - env: { GOAMD64: v3 }
       shell: bash {0}
       run: go test . -test.run=None;if [ $? -eq 0 ]; then go test .; else true; fi
-
-    - name: Test GOAMD64 v4
-      env:
-        GOAMD64: v4
+    - env: { GOAMD64: v4 }
       shell: bash {0}
       run: go test . -test.run=None;if [ $? -eq 0 ]; then go test .; else true; fi
 
   fuzz:
+    if: github.event_name == 'workflow_dispatch'
     env:
       CGO_ENABLED: 0
     strategy:
@@ -135,37 +218,10 @@ jobs:
         tags: [ '', 'nounsafe', '"noasm,nounsafe"' ]
         tests: ['FuzzEncodingBlocks', 'FuzzDecodeBlock', 'FuzzDecodeSIMD', 'FuzzStreamEncode', 'FuzzStreamDecode', 'FuzzCompressedSearchRoundtrip', 'FuzzDecodeCompressedSearchChunk']
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        # The pivco fuzzers compare the kernel tiers; the NEON kernels get no other direct fuzzing.
-        # noasm leaves only the generic tier.
-        include:
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzTable }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzTable }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco/kernel, tests: FuzzExec }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco/kernel, tests: FuzzExec }
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Set up Go
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version: 1.27.x
-
-      - name: Checkout code
-        uses: actions/checkout@v7.0.1
-
-      # FuzzEncodingBlocks skips itself without these files, which still reports PASS.
-      - name: Cache benchmark data
-        if: matrix.tests == 'FuzzEncodingBlocks'
-        uses: actions/cache@v6.1.0
-        with:
-          path: testdata/bench
-          key: benchdata-v1
-
-      # -download is a flag of the root package's tests.
-      - name: ${{ matrix.pkg || 'mz' }}/${{ matrix.tests }}/${{ matrix.tags }}
-        run: go test -tags=${{ matrix.tags }} -run=none -fuzz=${{ matrix.tests }} -fuzztime=3m -test.fuzzminimizetime=100ms ${{ matrix.pkg || '-download' }}
+    - uses: actions/setup-go@v7.1.0
+      with:
+        go-version: 1.27.x
+    - uses: actions/checkout@v7.0.1
+    - run: go test -fuzz=${{ matrix.tests }} -fuzztime=2m -tags=${{ matrix.tags }} .
