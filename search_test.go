@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tree-db/minlz/internal/race"
 	"github.com/tree-db/minlz/internal/reference"
 )
 
@@ -1001,7 +1002,7 @@ func TestBlockSearcherSkippedTooLarge(t *testing.T) {
 		}
 		// The block is above this identifier's block size.
 		stream := bytes.Clone(buf.Bytes())
-		copy(stream, makeHeader(4<<10, level >= LevelSuperFastSIMD))
+		copy(stream, makeHeader(4<<10, level >= LevelSuperFastSIMD, false))
 		if level == LevelUncompressed {
 			// The chunk length gives the size of an uncompressed block, so the body isn't read.
 			stream = stream[:bytes.Index(stream, data)]
@@ -1385,9 +1386,22 @@ func FuzzSearchNoFalseNegatives(f *testing.F) {
 			}
 		}
 	}
+	// Match lengths 9-16 check matchLen-8 in a stream with a dictionary whose content is overlap.
+	recs := testDictRecords(6, 40<<10)
+	for _, matchLen := range []int{4, 6} {
+		for tableSize := 8; tableSize <= 10; tableSize++ {
+			f.Add(recs, 8+matchLen, tableSize, testDictRecords(7, 1<<10))
+		}
+	}
+	f.Add(seeds[0], 8+3, 9, []byte("hello world"))
+	f.Add(prng, 8+8, 10, recs[:2<<10])
 
 	f.Fuzz(func(t *testing.T, data []byte, matchLen, tableSize int, overlap []byte) {
-		if len(data) < 256 || matchLen < 1 || matchLen > 8 || tableSize < 8 || tableSize > 23 {
+		if len(data) < 256 || matchLen < 1 || matchLen > 16 || tableSize < 8 || tableSize > 23 {
+			return
+		}
+		if matchLen > 8 {
+			testFuzzDictTables(t, data, matchLen-8, tableSize, overlap)
 			return
 		}
 		if len(overlap) > matchLen-1 {
@@ -1417,6 +1431,41 @@ func FuzzSearchNoFalseNegatives(f *testing.F) {
 			}
 		}
 	})
+}
+
+// testFuzzDictTables writes data in blocks of 4, 8 or 16 KiB, by tableSize, after a dictionary of up to 2 KiB of content,
+// and checks their search tables with testRefTables: they cover the output of the blocks, not the content.
+// It returns the number of tables.
+func testFuzzDictTables(t *testing.T, data []byte, matchLen, tableSize int, content []byte) (tables int) {
+	d, err := NewDict(content[:min(len(content), 2<<10)], -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WriterDict(d), WriterSearchTable(NewSearchTableConfig().WithMatchLen(matchLen)), WriterBlockSize(4<<10<<(tableSize%3)), WriterConcurrency(1))
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes()))); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("decode:", err)
+	}
+	return testRefTables(t, buf.Bytes(), data)
+}
+
+// TestSearchDictTables checks that testFuzzDictTables sees tables: fuzz inputs may get none, but compressible blocks
+// after a small dictionary get them.
+func TestSearchDictTables(t *testing.T) {
+	data, content := testDictRecords(6, 40<<10), testDictRecords(7, 1<<10)
+	for matchLen := 1; matchLen <= 8; matchLen++ {
+		for tableSize := 8; tableSize <= 10; tableSize++ {
+			if testFuzzDictTables(t, data, matchLen, tableSize, content) == 0 {
+				t.Errorf("match length %d, table size %d: no tables", matchLen, tableSize)
+			}
+		}
+	}
 }
 
 func BenchmarkBuildTableNoPrefix(b *testing.B) {
@@ -2586,6 +2635,51 @@ func FuzzSearchRoundtrip(f *testing.F) {
 	copy(straddle[minBlockSize-3:], "NEEDLE")
 	copy(straddle[2*minBlockSize+100:], "NEEDLE") // so the next block is not skipped
 	f.Add(straddle, []byte("NEEDLE"), 4, false)
+	// data[4] >= 0x80 adds a dictionary of 2 KiB from the middle of data: embedded and named, with a phrase book,
+	// at MinLZ and SIMD levels. Blocks hold 2 KiB after the content, so NEEDLE crosses each boundary of them.
+	recs := testDictRecords(5, 6*minBlockSize)
+	for i := 2 << 10; i < len(recs); i += 2 << 10 {
+		copy(recs[i-3:], "NEEDLE")
+	}
+	copy(recs[len(recs)/3:], "co64")
+	copy(recs[len(recs)-4:], "co64")
+	// Matches for the prefixed seeds: the byte prefix `"` before `","tags":["`, and the long prefix `"s` before `"score":`.
+	copy(recs[5000:], `"","tags":["`)
+	copy(recs[9000:], `"s"score":`)
+	for _, s := range []struct {
+		mode, long, only, fwd, dict byte
+		pattern                     string
+		matchLen                    int
+		usePrefix                   bool
+	}{
+		{0x02, 0, 0, 0, 0x80, "NEEDLE", 4, false},
+		{0x83, 0, 0, 2, 0xc1, `"tags":["`, 6, false},
+		{0x08, 0, 0, 1, 0x82, `","tags":["`, 6, true},
+		{0x8b, 1, 0, 3, 0xff, `"score":`, 4, true},
+		{0x00, 0, 1, 2, 0x80, "co64", 6, true},
+	} {
+		d := bytes.Clone(recs)
+		// data[5] is the first byte of the pattern, where the prefix then starts.
+		d[0], d[1], d[2], d[3], d[4], d[5] = s.mode, s.long, s.only, s.fwd, s.dict, s.pattern[0]
+		f.Add(d, []byte(s.pattern), s.matchLen, s.usePrefix)
+	}
+	// Issue #138: data[5] makes ',' the first prefix, so a match can start before it in the last bytes of block 0,
+	// whose table then has no window of it. Selected by data[1] and data[2]: a byte prefix, a long prefix with a
+	// window after it, and a prefix-only pattern.
+	for _, s := range []struct {
+		long, only byte
+		pattern    string
+	}{{0, 0, "QQQ,wxyz"}, {1, 0, "QQQ,wxyzab"}, {0, 1, "QQ,w"}} {
+		lead := bytes.Repeat([]byte("x"), 3*minBlockSize)
+		lead[0], lead[1], lead[2], lead[3], lead[5] = 0, s.long, s.only, 0, ','
+		copy(lead[minBlockSize-2:], s.pattern)
+		f.Add(lead, []byte(s.pattern), 4, true)
+	}
+	// The final block "Q,w" is shorter than the window after the prefix of the prefix-only pattern, so its table
+	// doesn't rule out the match from block 0.
+	final := append(bytes.Repeat([]byte("x"), minBlockSize-1), "QQ,w"...)
+	final[0], final[1], final[2], final[3], final[5] = 0, 0, 1, 0, ','
+	f.Add(final, []byte("QQ,w"), 4, true)
 	f.Fuzz(func(t *testing.T, data, pattern []byte, matchLen int, usePrefix bool) {
 		// 64 blocks reach every multi-block path; larger dense inputs only add
 		// time toward the fuzz worker's 10 s per-input limit.
@@ -2598,24 +2692,23 @@ func FuzzSearchRoundtrip(f *testing.F) {
 		cfg := NewSearchTableConfig().WithMatchLen(matchLen)
 		// usePrefix picks a prefix table; a second input bit selects a long
 		// (multi-byte) prefix when the pattern is long enough, so the fuzzer
-		// exercises the long-prefix boundary-straddle path too.
-		useLong := false
-		prefixOnly := false
-		if usePrefix && len(pattern) > 0 {
+		// exercises the long-prefix boundary-straddle path too. The prefix starts at
+		// the first byte of the pattern that equals data[5], or at its start: the
+		// bytes before it can start a match in the last bytes of a block whose table
+		// holds no window of the match.
+		if usePrefix {
+			at := max(bytes.IndexByte(pattern, data[5]), 0)
 			switch {
-			case len(data) > 2 && data[2]&1 == 1:
-				// Prefix-only: the long prefix IS the whole search pattern, so the
+			case data[2]&1 == 1:
+				// Prefix-only: the long prefix is the rest of the pattern, so the
 				// pattern has no matchLen window after it. The searcher must rule
 				// out all-zero tables yet still find every occurrence — including
 				// one in the no-overlap final block (the EOF tail-rescue path).
-				cfg = cfg.WithLongPrefix(pattern)
-				useLong = true
-				prefixOnly = true
-			case len(data) > 1 && data[1]&1 == 1 && len(pattern) >= 2+matchLen:
-				cfg = cfg.WithLongPrefix(pattern[:2])
-				useLong = true
+				cfg = cfg.WithLongPrefix(pattern[at:])
+			case data[1]&1 == 1 && len(pattern) >= at+2+matchLen:
+				cfg = cfg.WithLongPrefix(pattern[at : at+2])
 			default:
-				cfg = cfg.WithBytePrefix(pattern[0])
+				cfg = cfg.WithBytePrefix(pattern[at])
 			}
 		}
 
@@ -2632,6 +2725,29 @@ func FuzzSearchRoundtrip(f *testing.F) {
 		if mode&0x80 != 0 {
 			// Divided by the write mode count, so every level meets every write mode.
 			level = simdLevels[int(mode>>1)/7%len(simdLevels)]
+		}
+		// data[4] >= 0x80 writes the streams with a dictionary of up to 2 KiB of data, which blocks of 4 KiB have
+		// room for: embedded, or with bit 0 named by its ID and given to the readers, with bit 1 with a phrase book
+		// of the pattern and the start of data, so that matches come from entries. Bits 2-6 set the repeat position.
+		var wopts []WriterOption
+		var ropts []ReaderOption
+		var sopts []BlockSearchOption
+		var bopts []SidecarOption
+		if dm := data[4]; dm&0x80 != 0 {
+			content := data[len(data)/2:][:min(len(data)/2, 2<<10)]
+			rep := int(dm>>2&31)*len(content)/32 - 1
+			d, err := NewDict(content, rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dm&2 != 0 {
+				d = testPhraseDict(t, content, rep, []string{string(pattern[:min(len(pattern), dictMaxEntry)]), string(data[:dictMaxEntry/2])})
+			}
+			wopts = []WriterOption{WriterDict(d)}
+			if dm&1 != 0 {
+				wopts, ropts, sopts = []WriterOption{WriterDictID(d)}, []ReaderOption{ReaderDicts(d)}, []BlockSearchOption{BlockSearchDicts(d)}
+				bopts = []SidecarOption{SidecarDicts(d)}
+			}
 		}
 		// writeMode replays the selected writer mode onto w. Shared so the same
 		// mode drives both the inline stream and the sidecar stream below.
@@ -2684,16 +2800,16 @@ func FuzzSearchRoundtrip(f *testing.F) {
 		}
 
 		var buf bytes.Buffer
-		w := NewWriter(&buf, WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(cpu), WriterLevel(level))
+		w := NewWriter(&buf, append(slices.Clone(wopts), WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(cpu), WriterLevel(level))...)
 		if werr := writeMode(w); werr != nil {
-			return // some data may cause issues
+			t.Fatalf("write failed (mode %d): %v", (mode>>1)%7, werr)
 		}
 		if err := w.Close(); err != nil {
-			return
+			t.Fatalf("close failed: %v", err)
 		}
 
 		// Verify decodable.
-		decoded, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes())))
+		decoded, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes()), ropts...))
 		if err != nil {
 			t.Fatalf("decode failed: %v", err)
 		}
@@ -2701,63 +2817,21 @@ func FuzzSearchRoundtrip(f *testing.F) {
 			t.Fatal("decoded data mismatch")
 		}
 
-		// Collect all expected match offsets from the original data.
+		// Every occurrence of the pattern must be found, whatever the table.
 		var expected []int64
-		if prefixOnly {
-			// pattern == long prefix: every occurrence of the pattern must be found.
-			off := 0
-			for {
-				idx := bytes.Index(data[off:], pattern)
-				if idx < 0 {
-					break
-				}
-				expected = append(expected, int64(off+idx))
-				off += idx + 1
+		for off := 0; ; {
+			idx := bytes.Index(data[off:], pattern)
+			if idx < 0 {
+				break
 			}
-		} else if useLong {
-			// Long prefix: count occurrences preceded by the long prefix
-			// (conservative subset that must always be found).
-			lp := pattern[:2]
-			needle := append(append([]byte{}, lp...), pattern...)
-			off := 0
-			for {
-				idx := bytes.Index(data[off:], needle)
-				if idx < 0 {
-					break
-				}
-				expected = append(expected, int64(off+idx+len(lp)))
-				off += idx + 1
-			}
-		} else if usePrefix {
-			// For prefix tables, only count occurrences preceded by the prefix byte.
-			pfx := pattern[0]
-			needle := append([]byte{pfx}, pattern...)
-			off := 0
-			for {
-				idx := bytes.Index(data[off:], needle)
-				if idx < 0 {
-					break
-				}
-				// The match of the pattern (not including prefix) starts 1 byte later.
-				expected = append(expected, int64(off+idx+1))
-				off += idx + 1
-			}
-		} else {
-			off := 0
-			for {
-				idx := bytes.Index(data[off:], pattern)
-				if idx < 0 {
-					break
-				}
-				expected = append(expected, int64(off+idx))
-				off += idx + 1
-			}
+			expected = append(expected, int64(off+idx))
+			off += idx + 1
 		}
 
 		// Matches request forward context: never, every 3rd, always, or twice.
 		fwd := int(data[3] % 4)
 		if len(expected) > 0 {
-			searcher := NewBlockSearcher(bytes.NewReader(buf.Bytes()), BlockSearchCollectStats())
+			searcher := NewBlockSearcher(bytes.NewReader(buf.Bytes()), append(slices.Clone(sopts), BlockSearchCollectStats())...)
 			ft := newForwardTester(t, data, pattern, fwd)
 			err = searcher.Search(pattern, ft.callback)
 			if err != nil {
@@ -2796,20 +2870,20 @@ func FuzzSearchRoundtrip(f *testing.F) {
 		// That gives it a distinct skip/defer/boundary path, so it must
 		// independently find every match and the main stream must still decode.
 		var main, side bytes.Buffer
-		ws := NewWriter(&main, WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(cpu), WriterLevel(level), WriterSidecar(&side))
+		ws := NewWriter(&main, append(slices.Clone(wopts), WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(cpu), WriterLevel(level), WriterSidecar(&side))...)
 		if werr := writeMode(ws); werr != nil {
 			t.Fatalf("sidecar write failed (mode %d, inline succeeded): %v", (mode>>1)%7, werr)
 		}
 		if err := ws.Close(); err != nil {
 			t.Fatalf("sidecar close failed: %v", err)
 		}
-		if dec, derr := io.ReadAll(NewReader(bytes.NewReader(main.Bytes()))); derr != nil || !bytes.Equal(dec, data) {
+		if dec, derr := io.ReadAll(NewReader(bytes.NewReader(main.Bytes()), ropts...)); derr != nil || !bytes.Equal(dec, data) {
 			t.Fatalf("sidecar main stream not decodable/equal: err=%v", derr)
 		}
 		if len(expected) > 0 {
 			var want [][4]int64
 			for _, conc := range []int{1, 3} {
-				ss := NewSidecarSearcher(bytes.NewReader(main.Bytes()), bytes.NewReader(side.Bytes()), BlockSearchCollectStats(), BlockSearchConcurrency(conc))
+				ss := NewSidecarSearcher(bytes.NewReader(main.Bytes()), bytes.NewReader(side.Bytes()), append(slices.Clone(sopts), BlockSearchCollectStats(), BlockSearchConcurrency(conc))...)
 				ft := newForwardTester(t, data, pattern, fwd)
 				if serr := ss.Search(pattern, ft.callback); serr != nil {
 					t.Fatalf("sidecar search failed: %v", serr)
@@ -2839,6 +2913,23 @@ func FuzzSearchRoundtrip(f *testing.F) {
 						t.Fatalf("sidecar found offsets not in order: [%d]=%d <= [%d]=%d",
 							i, found[i], i-1, found[i-1])
 					}
+				}
+			}
+			// With a second config the table of either can skip a block, and the bytes before
+			// their first prefixes differ.
+			if usePrefix {
+				var built bytes.Buffer
+				second := NewSearchTableConfig().WithMatchLen(matchLen).WithBytePrefix(pattern[0])
+				if err := BuildSidecar(&built, bytes.NewReader(main.Bytes()), append(bopts, SidecarSearchTable(cfg), SidecarSearchTable(second), SidecarConcurrency(1))...); err != nil {
+					t.Fatalf("BuildSidecar: %v", err)
+				}
+				ft := newForwardTester(t, data, pattern, fwd)
+				if err := NewSidecarSearcher(bytes.NewReader(main.Bytes()), bytes.NewReader(built.Bytes()), sopts...).Search(pattern, ft.callback); err != nil {
+					t.Fatalf("sidecar with 2 configs: search failed: %v", err)
+				}
+				ft.done()
+				if !slices.Equal(ft.found, expected) {
+					t.Fatalf("sidecar with 2 configs: found %v, want %v", ft.found, expected)
 				}
 			}
 		}
@@ -3606,7 +3697,7 @@ func TestSearchReferenceRemoteRef0x47Bidirectional(t *testing.T) {
 	// produced by the reference; verify both parsers agree on offsets and sizes.
 	t.Run("prod→ref single ref", func(t *testing.T) {
 		chunk := appendRemoteBlockRef(nil, 12345, 42)
-		refs, err := reference.ParseRemoteBlockRefChunk(chunk[4:], maxBlockSize)
+		refs, err := reference.ParseRemoteBlockRefChunk(chunk[4:], maxBlockSize, false)
 		if err != nil {
 			t.Fatalf("reference parse: %v", err)
 		}
@@ -3621,7 +3712,7 @@ func TestSearchReferenceRemoteRef0x47Bidirectional(t *testing.T) {
 			{Offset: 1_000_000, MaxMinusActualLen: maxBlockSize - 1024},
 		}
 		chunk := reference.AppendRemoteBlockRefChunk(nil, refIn)
-		prodRefs, err := parseRemoteBlockRef(chunk[4:], maxBlockSize)
+		prodRefs, err := parseRemoteBlockRef(chunk[4:], maxBlockSize, false)
 		if err != nil {
 			t.Fatalf("production parseRemoteBlockRef: %v", err)
 		}
@@ -3640,11 +3731,18 @@ func TestSearchReferenceRemoteRef0x47Bidirectional(t *testing.T) {
 	})
 	t.Run("size 0 rejected", func(t *testing.T) {
 		chunk := appendRemoteBlockRef(nil, 12345, maxBlockSize)
-		if _, err := reference.ParseRemoteBlockRefChunk(chunk[4:], maxBlockSize); err == nil {
+		if _, err := reference.ParseRemoteBlockRefChunk(chunk[4:], maxBlockSize, false); err == nil {
 			t.Error("reference accepted a block of size 0")
 		}
-		if _, err := parseRemoteBlockRef(chunk[4:], maxBlockSize); err == nil {
+		if _, err := parseRemoteBlockRef(chunk[4:], maxBlockSize, false); err == nil {
 			t.Error("production accepted a block of size 0")
+		}
+	})
+	t.Run("wrapping delta rejected", func(t *testing.T) {
+		// From 100, a delta of 2^64-1 wraps to offset 99.
+		payload := binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(nil, 100), 0), ^uint64(0)), 0)
+		if _, err := parseRemoteBlockRef(payload, maxBlockSize, false); err == nil {
+			t.Error("production accepted a wrapping delta")
 		}
 	})
 }
@@ -4334,6 +4432,228 @@ func TestSearchStreamingForwardStraddle(t *testing.T) {
 	}
 }
 
+// TestSearchLeadBeforePrefix is the issue #138 regression. A match can start in the last bytes of a block, before its
+// first prefix: its prefixes then all start in the next block, so the table of the block holds no window of it.
+func TestSearchLeadBeforePrefix(t *testing.T) {
+	var mask [32]byte
+	mask[','>>3] |= 1 << (',' & 7)
+	ml4 := NewSearchTableConfig().WithMatchLen(4)
+	base := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog\n"), 8*minBlockSize/44)
+	const end = 4 * minBlockSize // the end of block 3
+	for _, tc := range []struct {
+		name string
+		cfg  SearchTableConfig
+		pat  string
+		// dense: every block has prefixes, so no table is empty and only the blocks of the match are decoded.
+		dense bool
+	}{
+		{"byte", ml4.WithBytePrefix(','), "QQQ,wxyz", false},
+		{"mask", ml4.WithMaskPrefix(mask), "QQQ,wxyz", false},
+		{"byte-dense", ml4.WithBytePrefix(' '), "QQQQQQ wxyz", true},
+		{"long", ml4.WithLongPrefix([]byte(",w")), "QQQ,wxyzab", false},
+		{"long-dense", ml4.WithLongPrefix([]byte("th")).WithExtras(2), "QQQthwxyzab", true},
+		{"prefix-only", ml4.WithLongPrefix([]byte(",w")), "QQ,w", false},
+	} {
+		pat := []byte(tc.pat)
+		for d := -len(pat) - 1; d <= 1; d++ {
+			data := bytes.Clone(base)
+			data[end+d-1] = 'Z' // not a prefix: the table doesn't hold the first window of the match
+			copy(data[end+d:], pat)
+			inline, main, side := searchStreams(t, tc.cfg, data)
+			straddle := d < 0 && d+len(pat) > 0
+			name := fmt.Sprintf("%s, match at block end%+d", tc.name, d)
+			bs := NewBlockSearcher(bytes.NewReader(inline), BlockSearchCollectStats())
+			checkSearchMatches(t, name+", inline", bs, pat, end+d)
+			ss := NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(side), BlockSearchCollectStats())
+			checkSearchMatches(t, name+", sidecar", ss, pat, end+d)
+			// The table of another config can skip the next block, as its first window of the pattern is in this one.
+			var built bytes.Buffer
+			if err := BuildSidecar(&built, bytes.NewReader(main), SidecarSearchTable(tc.cfg), SidecarSearchTable(ml4.WithBytePrefix('Q'))); err != nil {
+				t.Fatal(err)
+			}
+			checkSearchMatches(t, name+", sidecar with 2 configs", NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(built.Bytes())), pat, end+d)
+			other, _, _ := searchStreams(t, ml4.WithBytePrefix('Q'), data)
+			mixed := spliceTables(inline, other, end/minBlockSize)
+			checkSearchMatches(t, name+", inline with another config from the next block", NewBlockSearcher(bytes.NewReader(mixed)), pat, end+d)
+			if !tc.dense {
+				continue
+			}
+			// Besides false positives of the tables, only the blocks of the match are decoded, and only a
+			// straddling match can decode a block for the boundary scan.
+			want, boundary := 1, 0
+			if straddle {
+				want, boundary = 2, 1
+			}
+			for _, st := range []SearchStats{bs.Stats(), ss.Stats()} {
+				if st.BlocksSearched > want+st.BlocksFalsePositive || st.BlocksBoundaryScanned > boundary {
+					t.Errorf("%s: decoded %d blocks (%d false positives, %d for the boundary), want %d (up to %d for the boundary)",
+						name, st.BlocksSearched, st.BlocksFalsePositive, st.BlocksBoundaryScanned, want, boundary)
+				}
+			}
+		}
+	}
+
+	// Across a block shorter than the bytes before the first prefix: "QQQ" is split over block 0 and a block of
+	// 1 or 2 bytes, which EncodeBuffer makes from input that ends just into a block, and ",wxyzab" starts block 2.
+	// With the decoy, block 0 holds the first window of the pattern but not the second: it is deferred, then
+	// skipped on the table of block 1, which lacks the second window too.
+	for _, tc := range []struct {
+		pat, decoy string
+		splits     [][2]int
+	}{
+		{"QQQ,wxyzab", "", [][2]int{{1, 1}, {1, 2}, {2, 1}}},
+		{"QQQ,wxyz,wabcd", ",wxyz,", [][2]int{{1, 3}, {2, 6}}},
+	} {
+		pat := []byte(tc.pat)
+		for _, cfg := range []SearchTableConfig{ml4.WithBytePrefix(','), ml4.WithLongPrefix([]byte(",w"))} {
+			for _, split := range tc.splits {
+				k, m := split[0], split[1]
+				first := append(bytes.Clone(base[:minBlockSize-k]), pat[:k+m]...)
+				copy(first[64:], tc.decoy)
+				rest := append(bytes.Clone(pat[k+m:]), base[:2*minBlockSize]...)
+				inline, main, side := searchStreams(t, cfg, first, rest)
+				var built bytes.Buffer
+				if err := BuildSidecar(&built, bytes.NewReader(main), SidecarSearchTable(cfg)); err != nil {
+					t.Fatal(err)
+				}
+				name := fmt.Sprintf("%s, type %d, %d bytes, then a block of %d", tc.pat, cfg.tableType, k, m)
+				bs := NewBlockSearcher(bytes.NewReader(inline), BlockSearchCollectStats())
+				checkSearchMatches(t, name+", inline", bs, pat, minBlockSize-k)
+				if st := bs.Stats(); st.TablesMissing != 0 {
+					t.Fatalf("%s: %d blocks without a table", name, st.TablesMissing)
+				}
+				ss := NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(side), BlockSearchCollectStats())
+				checkSearchMatches(t, name+", sidecar", ss, pat, minBlockSize-k)
+				sb := NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(built.Bytes()), BlockSearchCollectStats())
+				checkSearchMatches(t, name+", built sidecar", sb, pat, minBlockSize-k)
+				// Block 0 holds the match, so it is decoded after all.
+				for _, st := range []SearchStats{bs.Stats(), ss.Stats(), sb.Stats()} {
+					if tc.decoy != "" && (st.BlocksDeferred == 0 || st.BlocksDeferredSkipped != 0) {
+						t.Fatalf("%s: %d deferred, %d of them skipped", name, st.BlocksDeferred, st.BlocksDeferredSkipped)
+					}
+				}
+			}
+		}
+	}
+
+	// A sidecar with one stream info whose tables change config from block 4 on, as a hand-made one can. Under the
+	// byte prefix 'Q', a decoy in block 4 holds the first window of the pattern but not the next, so block 4 can be
+	// deferred, then skipped on the table of block 5, unless block 3 is decoded first.
+	{
+		pat := []byte("QQQ,wxyz")
+		data := bytes.Clone(base)
+		copy(data[end-3:], pat)
+		copy(data[end+64:], "QQQ,wAB")
+		_, main, _ := searchStreams(t, ml4.WithBytePrefix(','), data)
+		var a, b bytes.Buffer
+		if err := BuildSidecar(&a, bytes.NewReader(main), SidecarSearchTable(ml4.WithBytePrefix(','))); err != nil {
+			t.Fatal(err)
+		}
+		if err := BuildSidecar(&b, bytes.NewReader(main), SidecarSearchTable(ml4.WithBytePrefix('Q'))); err != nil {
+			t.Fatal(err)
+		}
+		ss := NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(spliceTables(a.Bytes(), b.Bytes(), end/minBlockSize)))
+		checkSearchMatches(t, "sidecar with another config from the next block", ss, pat, end-3)
+	}
+
+	// A final block shorter than the match up to the end of the window after the prefix of a prefix-only pattern:
+	// its table lacks that window, so it doesn't rule out the match from block 0.
+	cfg := ml4.WithLongPrefix([]byte(",w"))
+	pat := []byte("QQ,w")
+	for k := 1; k <= 2; k++ {
+		for tail := 0; tail <= 4; tail++ {
+			data := append(bytes.Clone(base[:minBlockSize-k]), pat...)
+			data = append(data, bytes.Repeat([]byte("Z"), tail)...)
+			inline, main, side := searchStreams(t, cfg, data)
+			var built bytes.Buffer
+			if err := BuildSidecar(&built, bytes.NewReader(main), SidecarSearchTable(cfg)); err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("%s, final block %q", pat, data[minBlockSize:])
+			checkSearchMatches(t, name+", inline", NewBlockSearcher(bytes.NewReader(inline)), pat, minBlockSize-k)
+			checkSearchMatches(t, name+", sidecar", NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(side)), pat, minBlockSize-k)
+			checkSearchMatches(t, name+", built sidecar", NewSidecarSearcher(bytes.NewReader(main), bytes.NewReader(built.Bytes())), pat, minBlockSize-k)
+		}
+	}
+}
+
+// searchStreams encodes parts with cfg, each with EncodeBuffer, into an inline stream and a main stream with its
+// sidecar.
+func searchStreams(t *testing.T, cfg SearchTableConfig, parts ...[]byte) (inline, main, side []byte) {
+	t.Helper()
+	write := func(w *Writer) {
+		for _, p := range parts {
+			if err := w.EncodeBuffer(bytes.Clone(p)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ib, mb, sb bytes.Buffer
+	write(NewWriter(&ib, WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(1)))
+	write(NewWriter(&mb, WriterSearchTable(cfg), WriterBlockSize(minBlockSize), WriterConcurrency(1), WriterSidecar(&sb)))
+	return ib.Bytes(), mb.Bytes(), sb.Bytes()
+}
+
+// spliceTables returns stream or sidecar a with the search tables of its blocks from block m on taken from b, one
+// of the same blocks with tables of another config.
+func spliceTables(a, b []byte, m int) []byte {
+	walk := func(s []byte, fn func(table bool, c []byte)) {
+		for blk := 0; len(s) > 0; {
+			n := 4 + (int(s[1]) | int(s[2])<<8 | int(s[3])<<16)
+			c := s[:n]
+			s = s[n:]
+			switch c[0] {
+			case chunkTypeSearchTable, chunkTypeSearchTableCompressed:
+				fn(blk >= m, c)
+				continue
+			case chunkTypeUncompressedData, chunkTypeMinLZCompressedData, chunkTypeMinLZCompressedDataCompCRC, chunkTypeMinLZSIMD, chunkTypeRemoteBlockRef:
+				blk++
+			}
+			fn(false, c)
+		}
+	}
+	var tables [][]byte
+	walk(b, func(table bool, c []byte) {
+		if table {
+			tables = append(tables, c)
+		}
+	})
+	var out []byte
+	walk(a, func(table bool, c []byte) {
+		if table {
+			c, tables = tables[0], tables[1:]
+		}
+		out = append(out, c...)
+	})
+	return out
+}
+
+// checkSearchMatches searches for pat with s and checks that it finds exactly the matches at the stream offsets want,
+// each with Blocks that hold it at Offset.
+func checkSearchMatches(t *testing.T, name string, s interface {
+	Search([]byte, func(SearchResult) error) error
+}, pat []byte, want ...int) {
+	t.Helper()
+	var got []int
+	err := s.Search(pat, func(r SearchResult) error {
+		got = append(got, int(r.StreamOffset))
+		ctx := append(bytes.Clone(r.PrevBlock()), r.Blocks[1]...)
+		if r.Offset != int(r.StreamOffset-r.BlockStart) || r.Offset > len(ctx) || !bytes.HasPrefix(ctx[r.Offset:], pat) {
+			t.Errorf("%s: the Blocks of the match at %d don't hold it at Offset %d", name, r.StreamOffset, r.Offset)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: found matches at %v, want %v", name, got, want)
+	}
+}
+
 // TestSearchReadFromEncodeBufferStraddle is the issue #94 regression: ReadFrom
 // from a plain io.Reader and EncodeBuffer built the table of a block ending
 // their input without the following bytes, hiding a straddling match. Blocks
@@ -4401,6 +4721,57 @@ func TestSearchReadFromEncodeBufferStraddle(t *testing.T) {
 	}
 }
 
+// TestSearchDictEncodeBufferOverlap checks EncodeBuffer with blocks shorter than the overlap of the search tables:
+// with 4095 bytes of content in blocks of 4096, blocks hold 1 byte, and the long prefix "ABCDE" that starts in the
+// first block of "ABCD" ends in the next write. The tables of the blocks it writes must see the bytes after them.
+func TestSearchDictEncodeBufferOverlap(t *testing.T) {
+	d, err := NewDict(bytes.Repeat([]byte{'x'}, 4095), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := NewSearchTableConfig().WithMatchLen(1).WithLongPrefix([]byte("ABCDE"))
+	for _, cpu := range []int{1, 4} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, WriterDict(d), WriterBlockSize(4096), WriterSearchTable(cfg), WriterConcurrency(cpu))
+		for _, p := range []string{"ABCD", "EF"} {
+			if err := w.EncodeBuffer([]byte(p)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		if err := NewBlockSearcher(bytes.NewReader(buf.Bytes())).Search([]byte("ABCDEF"), func(SearchResult) error { found++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if found != 1 {
+			t.Errorf("cpu=%d: found %d, want 1", cpu, found)
+		}
+		// A block without a table is searched anyway, so check that the first block, "A", has a table that records
+		// the window "F" after the prefix that starts in it.
+		var first *reference.ParsedSearchTable
+		for b := buf.Bytes(); len(b) > 0 && !isDataChunk(b[0]); {
+			n := 4 + (int(b[1]) | int(b[2])<<8 | int(b[3])<<16)
+			if b[0] == chunkTypeSearchTable || b[0] == chunkTypeSearchTableCompressed {
+				parse := reference.ParseSearchTableChunk
+				if b[0] == chunkTypeSearchTableCompressed {
+					parse = reference.ParseSearchTableCompressedChunk
+				}
+				p, err := parse(b[4:n])
+				if err != nil {
+					t.Fatal(err)
+				}
+				first = &p
+			}
+			b = b[n:]
+		}
+		if first == nil || !first.Contains([]byte("F")) {
+			t.Errorf("cpu=%d: the first block has no table with the window \"F\"", cpu)
+		}
+	}
+}
+
 // TestSearchStraddleShortInteriorBlock covers a match that spans three blocks
 // because a mid-stream Flush emits an interior block shorter than len(pattern)-1.
 // Regression for a boundary scan that only spanned prevBlock+current and lost
@@ -4461,6 +4832,152 @@ func TestSearchStraddleShortInteriorBlock(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestSearchDeferShortNextBlock covers a deferred block before a block shorter than the pattern. A match can then
+// reach past the next block, whose table doesn't hold the windows of the match after it. Blocks of one byte come from
+// EncodeBuffer calls that end one byte into a block, and from a dictionary whose content nearly fills the block size.
+// The long prefix "AB" occurs twice in the pattern, and the second time starts in the block after the short one.
+func TestSearchDeferShortNextBlock(t *testing.T) {
+	text := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 200)
+	first := append(bytes.Clone(text[:minBlockSize]), 'X')
+	copy(first[minBlockSize-2:], "AB")
+	d, err := NewDict(bytes.Repeat([]byte{'x'}, 4095), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat := []byte("ABXABY")
+	for _, tc := range []struct {
+		name   string
+		writes [][]byte // with EncodeBuffer
+		opt    WriterOption
+	}{
+		{"EncodeBuffer", [][]byte{first, append([]byte("ABY"), text...)}, WriterConcurrency(1)},
+		{"dictionary", [][]byte{append([]byte("ABXABY"), text[:100]...)}, WriterDict(d)},
+	} {
+		data := slices.Concat(tc.writes...)
+		want := countOccurrences(data, pat)
+		var inline, main, side bytes.Buffer
+		cfg := NewSearchTableConfig().WithMatchLen(1).WithLongPrefix([]byte("AB"))
+		for _, w := range []*Writer{
+			NewWriter(&inline, WriterBlockSize(minBlockSize), WriterSearchTable(cfg), tc.opt),
+			NewWriter(&main, WriterBlockSize(minBlockSize), WriterSearchTable(cfg), tc.opt, WriterSidecar(&side)),
+		} {
+			for _, p := range tc.writes {
+				if err := w.EncodeBuffer(bytes.Clone(p)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		found := 0
+		if err := NewBlockSearcher(bytes.NewReader(inline.Bytes())).Search(pat, func(SearchResult) error { found++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if found != want {
+			t.Errorf("%s: found %d, want %d", tc.name, found, want)
+		}
+		if got := sidecarMatches(t, main.Bytes(), side.Bytes(), pat); got != want {
+			t.Errorf("%s, sidecar: found %d, want %d", tc.name, got, want)
+		}
+	}
+}
+
+// TestSearchDeferLongSizeVarint covers a deferred block before a block shorter than the pattern, whose chunk is longer
+// than its output: size varints need not be minimal, so a compressed block can follow 14 bytes of checksum and size.
+func TestSearchDeferLongSizeVarint(t *testing.T) {
+	text := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 200)
+	lits := []byte("X0123456789KLMN")
+	mid := append(bytes.Clone(lits), lits[1:5]...)
+	first := slices.Concat(text[:minBlockSize-2], []byte("AB"), mid)
+	last := append([]byte("ABY"), text[:100]...)
+	pat := slices.Concat([]byte("AB"), mid, []byte("ABY"))
+	cfg := NewSearchTableConfig().WithMatchLen(1).WithLongPrefix([]byte("AB"))
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WriterBlockSize(minBlockSize), WriterSearchTable(cfg), WriterConcurrency(1), WriterAddIndex(false))
+	for _, p := range [][]byte{first, last} {
+		if err := w.EncodeBuffer(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The block of mid: its literals and a copy, after a size varint of 10 bytes.
+	var ops [32]byte
+	n := emitLiteral(ops[:], lits)
+	n += emitCopy(ops[n:], len(lits)-1, 4)
+	payload := slices.Concat(binary.LittleEndian.AppendUint32(nil, crc(mid)), []byte{0x80 | byte(len(mid)), 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0}, ops[:n])
+	var stream []byte
+	blocks := 0
+	for _, c := range testSplitChunks(buf.Bytes()) {
+		if isDataChunk(c[0]) {
+			if blocks++; blocks == 2 {
+				if size, _, _, err := chunkBlock(c[0], c[4:], maxBlockSize, false); err != nil || size != len(mid) {
+					t.Fatalf("second block of %d bytes, %v", size, err)
+				}
+				c = append(appendChunkHeader(nil, chunkTypeMinLZCompressedData, len(payload)), payload...)
+			}
+		}
+		stream = append(stream, c...)
+	}
+	if got, err := io.ReadAll(NewReader(bytes.NewReader(stream))); err != nil || !bytes.Equal(got, slices.Concat(first, last)) {
+		t.Fatal("decode:", err)
+	}
+	found := 0
+	if err := NewBlockSearcher(bytes.NewReader(stream)).Search(pat, func(SearchResult) error { found++; return nil }); err != nil || found != 1 {
+		t.Fatalf("found %d, want 1: %v", found, err)
+	}
+}
+
+// TestSearchDeferOtherLayout covers a deferred block before a block whose table has another layout,
+// which can't answer the windows that the deferred block lacks.
+func TestSearchDeferOtherLayout(t *testing.T) {
+	text := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 200)
+	data := append(append(bytes.Clone(text[:minBlockSize-1]), 'A', 'B'), text[:500]...)
+	pat := []byte("AB")
+	cfg := NewSearchTableConfig().WithMatchLen(1)
+	var inline, main, side bytes.Buffer
+	for _, w := range []*Writer{
+		NewWriter(&inline, WriterBlockSize(minBlockSize), WriterSearchTable(cfg), WriterConcurrency(1), WriterAddIndex(false)),
+		NewWriter(&main, WriterBlockSize(minBlockSize), WriterSearchTable(cfg), WriterConcurrency(1), WriterSidecar(&side)),
+	} {
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second block has no prefix "ZZ", so its table has no window "B".
+	other := NewSearchTableConfig().WithLongPrefix([]byte("ZZ"))
+	other.baseTableSize = autoTableSize(minBlockSize)
+	other.resolveDefaults()
+	table, red := other.buildSearchTable(data[minBlockSize:], nil, nil, false)
+	withOther := func(b []byte) (out []byte) {
+		tables := 0
+		for _, c := range testSplitChunks(b) {
+			if c[0] == chunkTypeSearchTable || c[0] == chunkTypeSearchTableCompressed {
+				if tables++; tables == 2 {
+					c = appendSearchTableChunk(nil, &other, red, table)
+				}
+			}
+			out = append(out, c...)
+		}
+		if tables != 2 {
+			t.Fatalf("%d tables", tables)
+		}
+		return out
+	}
+	found := 0
+	if err := NewBlockSearcher(bytes.NewReader(withOther(inline.Bytes()))).Search(pat, func(SearchResult) error { found++; return nil }); err != nil || found != 1 {
+		t.Errorf("found %d, want 1: %v", found, err)
+	}
+	if got := sidecarMatches(t, main.Bytes(), withOther(side.Bytes()), pat); got != 1 {
+		t.Errorf("sidecar: found %d, want 1", got)
 	}
 }
 
@@ -4997,6 +5514,10 @@ func TestSearchSIMD(t *testing.T) {
 	}
 	for _, level := range simdLevels {
 		for _, cpu := range []int{1, 4} {
+			// Under race, one level encoded concurrently covers the goroutines, and the rest run without it.
+			if race.Enabled && (cpu == 1 || level != LevelBalancedSIMD) {
+				continue
+			}
 			for ci, cfg := range cfgs {
 				var inline, main, side bytes.Buffer
 				opts := []WriterOption{WriterLevel(level), WriterSearchTable(cfg), WriterBlockSize(16 << 10), WriterConcurrency(cpu)}
@@ -5215,4 +5736,150 @@ func (r noSeekEnd) Seek(offset int64, whence int) (int64, error) {
 		return 0, errors.New("no size")
 	}
 	return r.Reader.Seek(offset, whence)
+}
+
+// TestSearchDict checks BlockSearcher on streams with dictionaries, embedded and named, with and without a phrase book,
+// at every level and written every way, also with a needle across a flushed block of 3 bytes: it finds every match
+// with the data around it, also after skipped blocks, and in the last block by the prefix alone.
+func TestSearchDict(t *testing.T) {
+	content := testDictRecords(1, 8<<10)
+	plain, err := NewDict(content, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phrases := testPhraseDict(t, content[:4<<10], 5, testDictRecordEntries())
+	const bs, needle, prefix = 16 << 10, "SEARCH-DICT-NEEDLE", "co64"
+	size := 160 << 10
+	if testing.Short() {
+		size = 64 << 10
+	}
+	data := testDictRecords(3, size)
+	for i := 5000; i < len(data)-1000; i += 7919 {
+		copy(data[i:], needle)
+	}
+	copy(data[len(data)/2:], prefix)
+	copy(data[len(data)-len(prefix):], prefix)
+	// The flushed writes cut the needle that starts at 5000 into 5 bytes, a block of 3 and the rest.
+	cuts := []int{5005, 5008}
+	cfgs := []SearchTableConfig{NewSearchTableConfig().WithMatchLen(6), NewSearchTableConfig().WithMatchLen(4).WithLongPrefix([]byte(prefix))}
+	for li, level := range testDictAllLevels {
+		for di, d := range []*Dict{plain, phrases} {
+			k := li + di
+			named, method, cfg := k%2 == 1, k%5, cfgs[li%2]
+			var dicts []*Dict
+			opt := WriterDict(d)
+			if named {
+				opt, dicts = WriterDictID(d), []*Dict{d}
+			}
+			opts := []WriterOption{opt, WriterLevel(level), WriterBlockSize(bs), WriterConcurrency(1 + 3*(li/2%2)), WriterSearchTable(cfg)}
+			var stream []byte
+			if method < 4 {
+				stream = testDictStream(t, data, method, opts...)
+			} else {
+				var buf bytes.Buffer
+				w := NewWriter(&buf, opts...)
+				for i, p := range [][]byte{data[:cuts[0]], data[cuts[0]:cuts[1]], data[cuts[1]:]} {
+					if _, err := w.Write(p); err != nil {
+						t.Fatal(err)
+					}
+					if i < 2 {
+						if err := w.Flush(); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				stream = buf.Bytes()
+			}
+			testDictRead(t, stream, data, dicts...)
+			for _, p := range []string{needle, prefix, `"user":"chi_`} {
+				testDictSearch(t, stream, nil, data, []byte(p), BlockSearchDicts(dicts...))
+			}
+			if named {
+				// The error stops the searcher: a second search doesn't read on without the dictionary.
+				s := NewBlockSearcher(bytes.NewReader(stream))
+				for i := range 2 {
+					var missing DictMissingError
+					if err := s.Search([]byte(needle), func(SearchResult) error { return nil }); !errors.As(err, &missing) || missing.ID != d.ID() {
+						t.Fatalf("level %d: search %d without the dictionary: %v", level, i, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestSearchDictFramingSticky checks that the framing errors of a stream with a dictionary stop the searcher,
+// as a failed read of the dictionary does: a second search must not read on.
+func TestSearchDictFramingSticky(t *testing.T) {
+	d, err := NewDict(testDictRecords(1, 1<<10), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, WriterDict(d), WriterSearchTable(NewSearchTableConfig()))
+	if _, err := w.Write(testDictRecords(2, 4<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stream := buf.Bytes()
+	id := 4 + (int(stream[1]) | int(stream[2])<<8 | int(stream[3])<<16)
+	for _, tc := range []struct {
+		name   string
+		stream []byte
+	}{
+		{"end after the identifier", stream[:id]},
+		{"padding before the dictionary chunk", slices.Concat(stream[:id], []byte{ChunkTypePadding, 0, 0, 0}, stream[id:])},
+	} {
+		s := NewBlockSearcher(bytes.NewReader(tc.stream))
+		for i := range 2 {
+			if err := s.Search([]byte("x"), func(SearchResult) error { return nil }); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("%s: search %d: %v, want %v", tc.name, i, err, ErrCorrupt)
+			}
+		}
+	}
+}
+
+// TestSearchIdentifierSticky checks that a rejected stream identifier stops the searcher, as the framing errors of
+// TestSearchDictFramingSticky do: a second search must not search the rejected stream with the state of the one before.
+func TestSearchIdentifierSticky(t *testing.T) {
+	d, err := NewDict(testDictRecords(1, 1<<10), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := testDictRecords(2, 4<<10)
+	encode := func(opts ...WriterOption) []byte {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, opts...)
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	a, b := encode(WriterDict(d)), encode()
+	id := 4 + (int(b[1]) | int(b[2])<<8 | int(b[3])<<16)
+	magic := slices.Clone(b)
+	magic[4] ^= 0x20
+	for _, tc := range []struct {
+		name   string
+		stream []byte
+		want   error
+	}{
+		{"unknown identifier", slices.Concat(a, magic), ErrUnsupported},
+		{"short identifier", slices.Concat(a, []byte{ChunkTypeStreamIdentifier, 5, 0, 0}, []byte(magicBody), b[id:]), ErrCorrupt},
+	} {
+		s := NewBlockSearcher(bytes.NewReader(tc.stream))
+		for i := range 2 {
+			if err := s.Search(data[:8], func(SearchResult) error { return nil }); !errors.Is(err, tc.want) {
+				t.Errorf("%s: search %d: %v, want %v", tc.name, i, err, tc.want)
+			}
+		}
+	}
 }

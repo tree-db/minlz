@@ -22,6 +22,7 @@ compression ratio while retaining a high decompression speed.
 * ARM64 encoder+decoder assembly
 * Adjustable Compression (4 levels)
 * SIMD blocks: Huffman coded blocks that decode with AVX2, AVX-512 or NEON
+* Dictionaries, which make small blocks of similar data compress much better
 * Concurrent stream Compression
 * Concurrent stream Decompression
 * Skip forward in compressed streams via independent blocks
@@ -35,13 +36,31 @@ compression ratio while retaining a high decompression speed.
 * Powerful commandline utility
 * Customizable Bloom Filter Stream Search 
 
-This package implements the MinLZ specification v1.1 in Go.
+This package implements the MinLZ specification v1.2 in Go.
 
-For format specification see the included [SPEC.md](SPEC.md) and [SPEC_SIMD.md](SPEC_SIMD.md).
+For format specification see the included [SPEC.md](SPEC.md), [SPEC_SIMD.md](SPEC_SIMD.md) and [SPEC_DICT.md](SPEC_DICT.md).
+
+# Dictionaries
+
+A small block compresses poorly on its own: there is little before it to copy from.
+A dictionary gives every block shared data to start from, built from samples of data like the blocks:
+content that blocks copy from as if it came just before them, a phrase book of strings that blocks copy by number,
+and for SIMD blocks, tables that they use instead of coding their own.
+Records, log lines, messages and other small blocks of similar data compress much better with one.
+Streams of uniform data can include the dictionary they were built with, and often still come out smaller.
+
+```
+λ mz dict build -level 3 -o records.mzd samples/*.json
+λ mz c -dict records.mzd data.json
+```
+
+* [DICTIONARIES.md](DICTIONARIES.md) is a guide: when dictionaries help, how to build good ones, and how to use them.
+* [Dictionaries](#dictionaries-1) under Usage shows the Go API, and [Dictionaries](#dictionaries-2) under the commandline utility the `mz dict` commands.
+* [SPEC_DICT.md](SPEC_DICT.md) specifies dictionaries, and the blocks and streams that use them.
 
 # Changelog
 
-* [v1.3.0](https://github.com/tree-db/minlz/releases/tag/v1.3.0)
+* [v1.3.0](https://github.com/minio/minlz/releases/tag/v1.3.0)
   * Add SIMD blocks, format specification v1.1. See "SIMD Blocks" below.
     * Levels 4 to 7, with optional delta literals.
     * AVX2, AVX-512 and NEON decoding; amd64 and arm64 assembly encoders.
@@ -49,25 +68,25 @@ For format specification see the included [SPEC.md](SPEC.md) and [SPEC_SIMD.md](
     * `mz c` writes SIMD blocks by default. Use `-classic` for blocks that all MinLZ decoders can read.
     * `mz stats` and `mz d -block-debug` show the operations and streams of SIMD blocks.
 
-* [v1.2.0](https://github.com/tree-db/minlz/releases/tag/v1.2.0)
-  * Add [MinLZ Search](https://github.com/tree-db/minlz/blob/main/SEARCH.md).
-  * Add mz stats in https://github.com/tree-db/minlz/pull/39
-  * Align assembly encoders with Go in https://github.com/tree-db/minlz/pull/47
-  * l3: Do re-matching on borders in https://github.com/tree-db/minlz/pull/53
+* [v1.2.0](https://github.com/minio/minlz/releases/tag/v1.2.0)
+  * Add [MinLZ Search](https://github.com/minio/minlz/blob/main/SEARCH.md).
+  * Add mz stats in https://github.com/minio/minlz/pull/39
+  * Align assembly encoders with Go in https://github.com/minio/minlz/pull/47
+  * l3: Do re-matching on borders in https://github.com/minio/minlz/pull/53
  
-* [v1.1.0](https://github.com/tree-db/minlz/releases/tag/v1.1.0)
+* [v1.1.0](https://github.com/minio/minlz/releases/tag/v1.1.0)
   * Added SuperFast compression mode. See LevelSuperFast below.
   * Added ARM64 decompression assembly.
   * Added `-follow` to mz command to allow reading files while they are being written.
   * Improve default compression.
 
-* [v1.0.0](https://github.com/tree-db/minlz/releases/tag/v1.0.0)
+* [v1.0.0](https://github.com/minio/minlz/releases/tag/v1.0.0)
   * [Initial Release Blog Post](https://blog.min.io/minlz-compression-algorithm/).
 
 # Usage
 
-[![Go Reference](https://pkg.go.dev/badge/minio/minlz.svg)](https://pkg.go.dev/github.com/tree-db/minlz?tab=subdirectories)
-[![Go](https://github.com/tree-db/minlz/actions/workflows/go.yml/badge.svg)](https://github.com/tree-db/minlz/actions/workflows/go.yml)
+[![Go Reference](https://pkg.go.dev/badge/minio/minlz.svg)](https://pkg.go.dev/github.com/minio/minlz?tab=subdirectories)
+[![Go](https://github.com/minio/minlz/actions/workflows/go.yml/badge.svg)](https://github.com/minio/minlz/actions/workflows/go.yml)
 
 MinLZ can operate on *blocks* up to 8 MB or *streams* with unlimited length.
 
@@ -424,9 +443,18 @@ the `WriteTo` functionality.
 	fmt.Println("Wrote", n, "bytes. Error:", err)
 ```
 
-The `DecompressConcurrent` has similar functionality to `WriteTo`, but allows specifying the concurrency.
-By default `WriteTo` uses `runtime.NumCPU()` or at most 8 concurrent decompressors.
-Besides offering higher throughput using `DecompressConcurrent` will also make input reads async when used. 
+The `DecodeConcurrent` has similar functionality to `WriteTo`, but allows specifying the concurrency.
+`WriteTo` uses `runtime.NumCPU()` concurrent decompressors, and `DecodeConcurrent` with a concurrency of 0 or less
+uses `runtime.NumCPU()` or `runtime.GOMAXPROCS`, whichever is lower, and at most 8.
+Besides offering higher throughput using `DecodeConcurrent` will also make input reads async when used. 
+
+To decompress into memory, `(*Reader).AppendTo(dst []byte, max int64, concurrent int)` decodes the rest of a stream
+and appends it to `dst`, decoding blocks concurrently straight into `dst`.
+It cannot continue from a block that `Read` has returned only part of, so use it on a new or `Reset` Reader.
+When the compressed stream is in memory, `AppendDecompressed(dst, src []byte, max int64, concurrent int, opts ...ReaderOption)`
+does the same without a `Reader`, and is the fastest way to decompress a stream.
+Both return `ErrTooLarge` if the output would be larger than `max` bytes; a negative `max` means no limit.
+On an error, `dst` holds every block before the one that failed.
 
 For memory-sensitive systems, the maximum block size can be set below 8MB. For this use the `ReaderMaxBlockSize(int)`
 option.
@@ -523,6 +551,77 @@ err := searcher.Search([]byte("pattern"), func(r minlz.SearchResult) error {
 Prefix filtering can reduce table size by only indexing positions after specific bytes
 (e.g. `"` and `:` for JSON). See [SEARCH.md](SEARCH.md) for parameter tuning, prefix
 configuration, API details, and CLI usage.
+
+## Dictionaries
+
+A dictionary holds data that blocks refer to, so they compress better, most of all small ones.
+See [DICTIONARIES.md](DICTIONARIES.md) for a guide: when dictionaries help, how to build good ones, and how to use them.
+It holds content that blocks copy from as if it came just before them,
+and it can hold a phrase book of strings that blocks copy by number,
+and for SIMD levels, tables that blocks can use instead of including their own.
+
+Build dictionaries from samples of the data they will compress.
+A dictionary works at every level, but compresses best at the level it was built for,
+so `BuildDicts` builds one for each level you ask for:
+
+```Go
+	// samples are records like those the dictionary will compress.
+	builds, err := minlz.BuildDicts(samples, []int{minlz.LevelBalanced})
+	if err != nil {
+		return err
+	}
+	b := builds[0]
+	fmt.Printf("Test samples: %d bytes without the dictionary, %d with it\n", b.Without, b.Size)
+	dict := b.Dict
+
+	// Save the dictionary, and load it again later.
+	err = os.WriteFile("records.mzd", dict.Bytes(), 0o644)
+	...
+	dict, err = minlz.ParseDict(data)
+```
+
+A quarter of the samples, picked at random but the same each time, tests the dictionaries and is not used to build them,
+so the result estimates what to expect on new data. The builder also uses them to choose between options,
+so for a final number, test on data that wasn't among the samples.
+`BuildStreamDicts` builds dictionaries for a stream, cut into blocks as the Writer will cut it when the dictionary content
+takes the size that `DictBuildContentSize` allows. A smaller content, as on repetitive data, gives the Writer larger blocks.
+`NewDict` makes a dictionary of content only, for example the content of a zstd or S2 dictionary.
+
+A dictionary can be used by any number of goroutines at once.
+
+### Blocks with a Dictionary
+
+```Go
+	compressed, err := dict.Encode(nil, record, minlz.LevelBalanced)
+	...
+	record, err = dict.Decode(nil, compressed)
+```
+
+Decoding needs the dictionary that the block was encoded with.
+Use the slice that `Decode` returns: it may not start at `dst[0]`.
+
+### Streams with a Dictionary
+
+`WriterDict` includes the dictionary in the stream, so readers need nothing else.
+`WriterDictID` only names the dictionary by its ID, so readers must be given it:
+
+```Go
+	w := minlz.NewWriter(output, minlz.WriterDictID(dict))
+	...
+	r := minlz.NewReader(input, minlz.ReaderDicts(dict))
+```
+
+`ReaderDictResolver` can look up dictionaries by ID instead.
+A reader without a dictionary that a stream needs returns a `DictMissingError` with its ID.
+With a dictionary, blocks hold the block size minus the content size of the dictionary.
+
+### Dictionary IDs
+
+A dictionary is identified by a 64 bit hash of it.
+IDs are not globally unique: among n different dictionaries, two share an ID with
+a probability of about n²/2⁶⁵. So don't mix more dictionaries than needed in one context,
+such as those given to one reader.
+The hash is not cryptographic either, so an ID doesn't prove where a dictionary came from.
 
 ## Build Tags
 
@@ -888,17 +987,17 @@ RISCV users should use the classic MinLZ blocks since RISCV currently uses scala
 
 # Commandline utility
 
-Official releases can be downloaded from the [releases](https://github.com/tree-db/minlz/releases) section
+Official releases can be downloaded from the [releases](https://github.com/minio/minlz/releases) section
 with binaries for most platforms.
 
-To install from source execute `go install github.com/tree-db/minlz/cmd/mz@latest`.
+To install from source execute `go install github.com/minio/minlz/cmd/mz@latest`.
 
 ## Usage
 
 ```
 λ mz
 MinLZ compression tool vx.x built at home, (c) 2025 MinIO Inc.
-Homepage: https://github.com/tree-db/minlz
+Homepage: https://github.com/minio/minlz
 
 Usage:
 Compress:     mz c [options] <input>
@@ -943,14 +1042,14 @@ Options:
   -2    Default compression speed (default true)
   -3    Compress more, but a lot slower
   -bench int
-        Run benchmark n times. No output will be written
+        Run benchmark n times. With -dict, also without the dictionary, to compare. No output will be written
   -block
         Use as a single block. Will load content into memory. Max 8MB.
   -bs string
         Max block size. Examples: 64K, 256K, 1M, 8M. Must be power of two and <= 8MB (default "8M")
   -c    Write all output to stdout. Multiple input files will be concatenated
   -classic
-        Write classic MinLZ blocks, which all MinLZ decoders can read. Without it, SIMD blocks are written, which need a decoder for MinLZ format specification v1.1
+        Write classic MinLZ blocks, which all MinLZ decoders can read. Without it, SIMD blocks are written, which need a decoder for MinLZ format specification v1.1. With -dict, both need v1.2
   -cpu int
         Maximum number of threads to use (default 32)
   -help
@@ -1079,6 +1178,36 @@ $ mz c -search=4 -search.prefixes="," data.csv
 
 Without search tables, the search command falls back to decompressing every block.
 
+## Dictionaries
+
+`mz dict build` builds dictionaries from sample files, one for each level of `-level`:
+
+```
+λ mz dict build -level 1,2 samples/*.json
+```
+
+With one input file, it builds them for a stream of that file, with blocks of `-bs`:
+
+```
+λ mz dict build -level 2 -bs 1M server.log
+```
+
+Dictionaries are written as `<id>.mzd`, where `<id>` is the ID of the dictionary,
+such as `3680-7aae-2472-a609.mzd`.
+
+`mz c -dict <file>` compresses with a dictionary, which streams include.
+With `-dict.id`, streams only name it, and decompressing them needs the dictionary file:
+mz looks for `<id>.mzd` next to the input, in the current directory, in `-dict.dir`
+and in the directories of `MZ_DICT_PATH`, or takes it from `mz d -dict <file>`.
+Blocks (`mz c -block`) always need `-dict` to decompress.
+
+Other commands:
+- `mz dict convert` converts a zstd, S2 or raw dictionary to a MinLZ dictionary.
+- `mz dict info` shows what dictionaries hold. `-show` prints their parts, and `-save` writes them to files.
+- `mz dict comment` shows or changes the comment of a dictionary: text about it, which `mz dict build` and `convert` fill with how they made it.
+- `mz dict extract` writes the dictionaries that compressed streams include to files.
+- `mz stats` shows what the blocks of streams take from their dictionaries.
+
 # Snappy/S2 Compatibility
 
 MinLZ is designed to be easily upgradable from [Snappy](https://github.com/google/snappy) 
@@ -1123,17 +1252,27 @@ Reference code is provided in the `internal/reference` folder.
 This provides simplified, but explicit versions of the block de/encoder;
 stream and index decoders with minimal dependencies.
 
-There are official Go and Rust ports, plus an experimental C port; see the table below. 
+There are official Go and Rust ports; see the table below. 
 If you are interested in porting MinLZ to another language, open a discussion topic.
 
 If you do a port, feel free to send in a PR for this table:
 
-| Language | Repository Link                                                                         | License      | Block Read | Block Write | Stream Read | Stream Write | Index | Search | Snappy Fallback |
-|----------|-----------------------------------------------------------------------------------------|--------------|------------|-------------|-------------|--------------|-------|--------|-----------------|
-| Go       | [github.com/tree-db/minlz](https://github.com/tree-db/minlz)                                | Apache 2.0   | ✅          | ✅           | ✅           | ✅            | ✅     | ✅      | ✅               |  
-| Rust     | [github.com/KarpelesLab/minlz-rs](https://github.com/KarpelesLab/minlz-rs)              | BSD-3-Clause | ✅          | ✅           | ✅           | ✅            | ✅     |        | ✅               |  
-| Rust     | [github.com/tree-db/minlz-rs](https://github.com/tree-db/minlz-rs)                          | Apache 2.0   | ✅          | ✅           | ✅           | ✅            | ✅     |        |                 |  
-| C        | [Experimental GIST](https://gist.github.com/klauspost/5796a5aa116a15eb7341ffa8427bbe7a) | CC0          | ✅          | ✅           |             |              |       |        |                 |
+| Feature         | [Go][port-go] | [Rust (KarpelesLab)][port-rs-kl] | [Rust (MinIO)][port-rs-minio] |
+|-----------------|---------------|----------------------------------|-------------------------------|
+| License         | Apache 2.0    | BSD-3-Clause                     | Apache 2.0                    |
+| Block Read      | ✅            | ✅                               | ✅                            |
+| Block Write     | ✅            | ✅                               | ✅                            |
+| SIMD Blocks     | ✅            |                                  | ✅                            |
+| Stream Read     | ✅            | ✅                               | ✅                            |
+| Stream Write    | ✅            | ✅                               | ✅                            |
+| Index           | ✅            | ✅                               | ✅                            |
+| Search          | ✅            |                                  |                               |
+| Snappy Fallback | ✅            | ✅                               |                               |
+| Dictionaries    | ✅            |                                  |                               |
+
+[port-go]: https://github.com/minio/minlz
+[port-rs-kl]: https://github.com/KarpelesLab/minlz-rs
+[port-rs-minio]: https://github.com/minio/minlz-rs
 
 
 Indicated features must support all parts of each feature as described in the specification.

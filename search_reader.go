@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"slices"
 )
 
 // ErrSearchTablesUnusable is returned by BlockSearcher.Search when
@@ -241,75 +242,41 @@ type lazyBlock struct {
 	maxBlock   int
 	simd       bool // the stream identifier allows SIMD chunks
 
+	dict      *Dict  // the dictionary of the stream of the block, or nil
 	decompLen int    // decompressed size; avoids decode to get length
 	decoded   []byte // cached result; nil until first decode
 	ignoreCRC bool
+	deferred  bool // skipped after deferral: counted in BlocksDeferredSkipped
 }
 
 func (lb *lazyBlock) decode() []byte {
 	if lb.decoded != nil {
 		return lb.decoded
 	}
+	var d []byte
+	var err error
 	if lb.main != nil {
-		d, err := readAndDecodeMainBlock(lb.main, lb.mainOffset, lb.decompLen, lb.maxBlock, lb.simd, lb.ignoreCRC)
-		if err != nil {
-			return nil
-		}
-		lb.decoded = d
-		return d
+		d, err = readAndDecodeMainBlock(lb.main, lb.mainOffset, lb.decompLen, lb.maxBlock, lb.simd, lb.ignoreCRC, lb.dict)
+	} else {
+		// The searcher checked the chunk against its stream when it buffered it.
+		d, err = decodeDataChunk(&decBuf{}, lb.chunkType, lb.chunkData, lb.decompLen, maxBlockSize, true, lb.ignoreCRC, lb.dict)
 	}
-	buf := lb.chunkData
-	if len(buf) < checksumSize {
+	if err != nil {
 		return nil
 	}
-	checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
-	buf = buf[checksumSize:]
-
-	switch lb.chunkType {
-	case chunkTypeUncompressedData:
-		if !lb.ignoreCRC && crc(buf) != checksum {
-			return nil
-		}
-		lb.decoded = make([]byte, len(buf))
-		copy(lb.decoded, buf)
-	case chunkTypeMinLZSIMD:
-		n, block, err := simdChunkHeader(lb.chunkData, maxBlockSize)
-		if err != nil || n != lb.decompLen {
-			return nil
-		}
-		dst := make([]byte, n)
-		if decodeSIMDChunk(dst, lb.chunkData, block, lb.ignoreCRC) != nil {
-			return nil
-		}
-		lb.decoded = dst
-	default:
-		n, hdrLen, err := minLZChunkLen(buf)
-		if err != nil || n != lb.decompLen {
-			return nil
-		}
-		dst := make([]byte, n)
-		if minLZDecode(dst, buf[hdrLen:]) != 0 {
-			return nil
-		}
-		toCRC := dst
-		if lb.chunkType == chunkTypeMinLZCompressedDataCompCRC {
-			toCRC = buf[hdrLen:]
-		}
-		if !lb.ignoreCRC && crc(toCRC) != checksum {
-			return nil
-		}
-		lb.decoded = dst
-	}
-	return lb.decoded
+	lb.decoded = d
+	return d
 }
 
 // pendingBlock holds a block whose decode is deferred until the next
 // block's search table can confirm or deny a boundary match.
 type pendingBlock struct {
 	lazy         lazyBlock
-	blockStart   int64    // stream offset where this block's decompressed data starts
-	deferHashes  []uint32 // absent window hashes at full baseTableSize resolution
-	tableNoMatch bool     // table said no match (decoded only for boundary check)
+	blockStart   int64             // stream offset where this block's decompressed data starts
+	deferHashes  []uint32          // absent window hashes at full baseTableSize resolution
+	cfg          SearchTableConfig // of the table that gave deferHashes
+	tableNoMatch bool              // table said no match (decoded only for boundary check)
+	lead         int               // patternLead of the table: BlockSearcher.lead if the block is skipped
 }
 
 type deferredMatch struct {
@@ -365,9 +332,13 @@ type BlockSearcher struct {
 	// data block bumps TablesUnusable and clears this flag.
 	blockTableUnusable bool
 
-	decoded   [2][]byte // alternating decode buffers
+	decoded   [2]decBuf // alternating decode buffers
 	decIdx    int       // which buffer was last used (0 or 1)
 	prevBlock []byte    // points into decoded[(decIdx+1)&1], nil if skipped
+	// dict is the dictionary of the stream, from the dictionary chunk that follows an identifier that sets wantDict.
+	dict     *Dict
+	wantDict bool
+	dicts    streamDicts
 	// tailBuf holds the last len(pattern)-1 bytes of the current contiguous run
 	// of scanned blocks, so a match straddling 3+ blocks (e.g. across a short
 	// Flush block whose length is < len(pattern)-1) is still found by the
@@ -383,9 +354,13 @@ type BlockSearcher struct {
 	// across iterations to avoid a per-skipped-block heap alloc.
 	prevLazy      *lazyBlock
 	prevLazyStore lazyBlock
-	deferred      []deferredMatch // pending ErrSearchForward re-dispatches, in stream order
-	pending       *pendingBlock   // block deferred pending next table check
-	cstDec        *cstDecoder     // lazy decoder state for 0x46 chunks
+	// lead is set while prevLazy holds a block skipped on its table: the number of pattern bytes before the
+	// first prefix of that table (patternLead). A match can start that many bytes before the end of the
+	// skipped block, so the next block decides whether it must be decoded after all (lookBack).
+	lead     int
+	deferred []deferredMatch // pending ErrSearchForward re-dispatches, in stream order
+	pending  *pendingBlock   // block deferred pending next table check
+	cstDec   *cstDecoder     // lazy decoder state for 0x46 chunks
 	// tailRescue is set when the most recently processed block was skipped only
 	// because its (prefix) search table was all-zero. That skip is sound for any
 	// block with forward overlap, but a stream's final block is tabled without
@@ -481,6 +456,28 @@ func BlockSearchConcurrency(n int) BlockSearchOption {
 	}
 }
 
+// BlockSearchDicts gives the searcher dictionaries that streams name by their ID, as ReaderDicts does for a Reader.
+// A search returns a DictMissingError for a stream that names a dictionary that the searcher wasn't given.
+func BlockSearchDicts(dicts ...*Dict) BlockSearchOption {
+	return func(s *BlockSearcher) error {
+		if slices.ContainsFunc(dicts, notDict) {
+			return errors.New("minlz: BlockSearchDicts: nil or zero dictionary")
+		}
+		s.dicts.dicts = append(s.dicts.dicts, dicts...)
+		return nil
+	}
+}
+
+// BlockSearchDictResolver gives the searcher fn, which returns the dictionary with an ID that a stream names,
+// when BlockSearchDicts doesn't have it, as ReaderDictResolver does for a Reader.
+// fn returns nil if it has none, which the searcher reports as a DictMissingError.
+func BlockSearchDictResolver(fn func(id uint64) (*Dict, error)) BlockSearchOption {
+	return func(s *BlockSearcher) error {
+		s.dicts.resolver = fn
+		return nil
+	}
+}
+
 // NewBlockSearcher creates a BlockSearcher for the given reader.
 func NewBlockSearcher(r io.Reader, opts ...BlockSearchOption) *BlockSearcher {
 	s := &BlockSearcher{
@@ -515,6 +512,7 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 	s.deferred = nil
 	s.pending = nil
 	s.prevLazy = nil
+	s.lead = 0
 	s.tailBuf = s.tailBuf[:0]
 	s.tailRescue = false
 	s.winInit = false
@@ -525,9 +523,13 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 
 	for {
 		if !s.readFull(s.tmp[:4]) {
+			if s.err == io.EOF && s.wantDict {
+				s.err = ErrCorrupt
+				return s.err
+			}
 			if s.err == io.EOF {
 				if s.pending != nil {
-					if err := s.resolvePending(pattern, fn); err != nil {
+					if err := s.resolvePending(pattern, fn, 0); err != nil {
 						return err
 					}
 				}
@@ -553,20 +555,36 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				return ErrCorrupt
 			}
 		}
+		if isDictChunk(chunkType) != s.wantDict {
+			// A later search would read on from inside the chunk, or past the dictionary.
+			s.err = ErrCorrupt
+			return s.err
+		}
 
 		switch chunkType {
-		case ChunkTypeStreamIdentifier:
-			if chunkLen != magicBodyLen {
-				return errIdentifierLen(chunkLen)
+		case chunkTypeDict, chunkTypeDictID:
+			s.wantDict = false
+			d, err := s.dicts.read(s.r, chunkType, chunkLen)
+			if err != nil {
+				// The chunk is read, so a later search would go on without the dictionary.
+				s.err = err
+				return err
 			}
-			if !s.readFull(s.tmp[:magicBodyLen]) {
+			s.dict = d
+			continue
+
+		case ChunkTypeStreamIdentifier:
+			// A later search would read on with the state of the stream before, or from inside the identifier.
+			if chunkLen < magicBodyLen || chunkLen > len(s.tmp) {
+				s.err = errIdentifierLen(chunkLen)
 				return s.err
 			}
-			if string(s.tmp[:len(magicBody)]) != magicBody {
-				return ErrUnsupported
+			if !s.readFull(s.tmp[:chunkLen]) {
+				return s.err
 			}
-			blockSize, err := streamBlockSizeFromHeaderByte(s.tmp[magicBodyLen-1])
+			id, err := parseMinLZStreamID(s.tmp[:chunkLen])
 			if err != nil {
+				s.err = err
 				return err
 			}
 			// A concatenated stream starts here. Scan any held-back tail block
@@ -581,12 +599,14 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 					return err
 				}
 			}
-			s.maxBlock = blockSize
-			s.simd = s.tmp[magicBodyLen-1]&streamFlagSIMD != 0
+			s.maxBlock = id.maxBlock
+			s.simd = id.simd
+			s.dict, s.wantDict = nil, id.dict
 			s.blockStart = 0
 			s.pending = nil
 			s.prevBlock = nil
 			s.prevLazy = nil
+			s.lead = 0
 			s.tailBuf = s.tailBuf[:0]
 			s.blockTable = nil
 			s.blockTableUnusable = false
@@ -632,12 +652,6 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			s.blockReductions = reductions
 			s.blockTable = table
 			s.blockTableUnusable = false
-			// Resolve any pending block against this new table.
-			if s.pending != nil {
-				if err := s.resolvePending(pattern, fn); err != nil {
-					return err
-				}
-			}
 			if s.collectStats {
 				if !s.winInit {
 					s.winCfg = cfg
@@ -682,11 +696,6 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				s.blockReductions = headRed
 				s.blockTable = nil
 				s.blockTableUnusable = true
-				if s.pending != nil {
-					if err := s.resolvePending(pattern, fn); err != nil {
-						return err
-					}
-				}
 				if s.collectStats {
 					s.stats.TablesPresent++
 					s.stats.TablesBytes += int64(chunkLen + 4)
@@ -709,11 +718,6 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			s.blockReductions = reductions
 			s.blockTable = table
 			s.blockTableUnusable = false
-			if s.pending != nil {
-				if err := s.resolvePending(pattern, fn); err != nil {
-					return err
-				}
-			}
 			if s.collectStats {
 				if !s.winInit {
 					s.winCfg = cfg
@@ -759,9 +763,8 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			if chunkLen < checksumSize || chunkType == chunkTypeMinLZSIMD && !s.simd {
 				return ErrCorrupt
 			}
-			// Resolve any pending block that wasn't resolved at table arrival.
 			if s.pending != nil {
-				if err := s.resolvePending(pattern, fn); err != nil {
+				if err := s.resolvePending(pattern, fn, chunkLen); err != nil {
 					return err
 				}
 			}
@@ -770,6 +773,17 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				s.stats.BlocksTotal++
 			}
 			s.tailRescue = false
+			lead := s.lead
+			s.lead = 0
+			// A valid chunk holds a block of its size less 14 bytes at least: a checksum and a block
+			// header of up to 10 bytes. When the table can't rule out a match from the skipped block
+			// before, decode that block first, so the boundary checks below see its tail.
+			if lead > 0 && !leadCovered(&s.blockInfo, s.blockTable, pattern, lead, chunkLen-14) {
+				if err := s.lookBack(nil, pattern, lead, s.blockStart); err != nil {
+					return err
+				}
+				lead = 0
+			}
 			tableNoMatch := false
 			deferrable := false
 			if s.blockTable != nil {
@@ -801,6 +815,7 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 						}
 						s.prevBlock = nil
 						s.tailBuf = s.tailBuf[:0]
+						s.lead = patternLead(&savedInfo, pattern)
 						continue
 					}
 					tableNoMatch = true
@@ -820,6 +835,8 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 							lazy:        *s.prevLazy,
 							blockStart:  s.blockStart,
 							deferHashes: dh,
+							cfg:         savedInfo,
+							lead:        patternLead(&savedInfo, pattern),
 						}
 						s.prevLazy = nil
 						s.blockStart += int64(decompLen)
@@ -861,7 +878,7 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			if !s.readFull(s.buf[:chunkLen]) {
 				return s.err
 			}
-			blk, err := s.decodeChunk(chunkType, s.buf[:chunkLen])
+			blk, err := s.decodeChunk(chunkType, s.buf[:chunkLen], s.dict)
 			if err != nil {
 				return err
 			}
@@ -874,6 +891,11 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			s.blockMatches = 0
 			blockOff := s.blockStart
 			s.blockStart += int64(n)
+			if lead > 0 {
+				if err := s.lookBack(blk, pattern, lead, blockOff); err != nil {
+					return err
+				}
+			}
 			if len(s.deferred) > 0 {
 				if err := s.flushDeferred(blk, fn); err != nil {
 					return err
@@ -901,7 +923,7 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				return ErrCorrupt
 			}
 			if s.pending != nil {
-				if err := s.resolvePending(pattern, fn); err != nil {
+				if err := s.resolvePending(pattern, fn, chunkLen); err != nil {
 					return err
 				}
 			}
@@ -910,6 +932,14 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				s.stats.BlocksTotal++
 			}
 			s.tailRescue = false
+			lead := s.lead
+			s.lead = 0
+			if lead > 0 && !leadCovered(&s.blockInfo, s.blockTable, pattern, lead, chunkLen-checksumSize) {
+				if err := s.lookBack(nil, pattern, lead, s.blockStart); err != nil {
+					return err
+				}
+				lead = 0
+			}
 			tableNoMatch := false
 			if s.blockTable != nil {
 				savedTable := s.blockTable
@@ -937,6 +967,7 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 						}
 						s.prevBlock = nil
 						s.tailBuf = s.tailBuf[:0]
+						s.lead = patternLead(&s.blockInfo, pattern)
 						continue
 					}
 					tableNoMatch = true
@@ -975,13 +1006,13 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 				return ErrTooLarge
 			}
 			di := s.decIdx ^ 1
-			if n > len(s.decoded[di]) {
-				s.decoded[di] = make([]byte, n)
-			}
-			if !s.readFull(s.decoded[di][:n]) {
+			// The block is read where blocks decode, so the buffer keeps the content of the dictionary.
+			dst, cl := s.decoded[di].room(n, s.dict, s.maxBlock, 0)
+			blk := dst[cl:]
+			if !s.readFull(blk) {
 				return s.err
 			}
-			if !s.ignoreCRC && crc(s.decoded[di][:n]) != checksum {
+			if !s.ignoreCRC && crc(blk) != checksum {
 				return ErrCRC
 			}
 
@@ -992,8 +1023,12 @@ func (s *BlockSearcher) Search(pattern []byte, fn func(r SearchResult) error) er
 			s.blockMatches = 0
 			blockOff := s.blockStart
 			s.blockStart += int64(n)
-			blk := s.decoded[di][:n]
 			s.decIdx = di
+			if lead > 0 {
+				if err := s.lookBack(blk, pattern, lead, blockOff); err != nil {
+					return err
+				}
+			}
 			if len(s.deferred) > 0 {
 				if err := s.flushDeferred(blk, fn); err != nil {
 					return err
@@ -1270,117 +1305,37 @@ func (s *BlockSearcher) ensureBuf(n int) {
 	s.buf = s.buf[:n]
 }
 
-// decodeChunk decompresses the payload of a MinLZ or SIMD data chunk using one of the alternating buffers.
-func (s *BlockSearcher) decodeChunk(chunkType byte, buf []byte) ([]byte, error) {
+// decodeChunk decompresses the payload of a data chunk of a stream with dictionary d, or none,
+// using one of the alternating buffers. The stream allowed the chunk type when it was read.
+func (s *BlockSearcher) decodeChunk(chunkType byte, buf []byte, d *Dict) ([]byte, error) {
 	di := s.decIdx ^ 1
-	if chunkType == chunkTypeMinLZSIMD {
-		n, block, err := simdChunkHeader(buf, s.maxBlock)
-		if err != nil {
-			return nil, err
-		}
-		if n > len(s.decoded[di]) {
-			s.decoded[di] = make([]byte, n)
-		}
-		if err := decodeSIMDChunk(s.decoded[di][:n], buf, block, s.ignoreCRC); err != nil {
-			return nil, err
-		}
+	blk, err := decodeDataChunk(&s.decoded[di], chunkType, buf, 0, s.maxBlock, true, s.ignoreCRC, d)
+	if err == nil {
 		s.decIdx = di
-		return s.decoded[di][:n], nil
 	}
-	checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
-	buf = buf[checksumSize:]
-
-	n, hdrLen, err := minLZChunkLen(buf)
-	if err != nil {
-		return nil, err
-	}
-	if n > s.maxBlock {
-		return nil, ErrTooLarge
-	}
-	if n > len(s.decoded[di]) {
-		s.decoded[di] = make([]byte, n)
-	}
-	buf = buf[hdrLen:]
-	if n == 0 || n < len(buf) {
-		return nil, ErrCorrupt
-	}
-	if ret := minLZDecode(s.decoded[di][:n], buf); ret != 0 {
-		return nil, ErrCorrupt
-	}
-	toCRC := s.decoded[di][:n]
-	if chunkType == chunkTypeMinLZCompressedDataCompCRC {
-		toCRC = buf
-	}
-	if !s.ignoreCRC && crc(toCRC) != checksum {
-		return nil, ErrCRC
-	}
-	s.decIdx = di
-	return s.decoded[di][:n], nil
+	return blk, err
 }
 
 // decodePending decompresses a pending block using one of the alternating buffers.
 func (s *BlockSearcher) decodePending(p *pendingBlock) ([]byte, error) {
-	lb := &p.lazy
-	if lb.chunkType == chunkTypeMinLZSIMD {
-		return s.decodeChunk(lb.chunkType, lb.chunkData)
-	}
-	buf := lb.chunkData
-	if len(buf) < checksumSize {
-		return nil, ErrCorrupt
-	}
-	checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
-	buf = buf[checksumSize:]
-
-	di := s.decIdx ^ 1
-	if lb.chunkType == chunkTypeUncompressedData {
-		n := len(buf)
-		if n > len(s.decoded[di]) {
-			s.decoded[di] = make([]byte, n)
-		}
-		copy(s.decoded[di][:n], buf)
-		if !s.ignoreCRC && crc(s.decoded[di][:n]) != checksum {
-			return nil, ErrCRC
-		}
-		s.decIdx = di
-		return s.decoded[di][:n], nil
-	}
-
-	n, hdrLen, err := minLZChunkLen(buf)
-	if err != nil {
-		return nil, err
-	}
-	if n > s.maxBlock {
-		return nil, ErrTooLarge
-	}
-	if n > len(s.decoded[di]) {
-		s.decoded[di] = make([]byte, n)
-	}
-	if n == 0 || n < len(buf)-hdrLen {
-		return nil, ErrCorrupt
-	}
-	if ret := minLZDecode(s.decoded[di][:n], buf[hdrLen:]); ret != 0 {
-		return nil, ErrCorrupt
-	}
-	toCRC := s.decoded[di][:n]
-	if lb.chunkType == chunkTypeMinLZCompressedDataCompCRC {
-		toCRC = buf[hdrLen:]
-	}
-	if !s.ignoreCRC && crc(toCRC) != checksum {
-		return nil, ErrCRC
-	}
-	s.decIdx = di
-	return s.decoded[di][:n], nil
+	return s.decodeChunk(p.lazy.chunkType, p.lazy.chunkData, p.lazy.dict)
 }
 
-// resolvePending decodes or skips the pending block. If the next block's
-// search table is available (s.blockTable != nil), the deferred hashes are
-// checked to decide. Otherwise the block is decoded (conservative).
-func (s *BlockSearcher) resolvePending(pattern []byte, fn func(SearchResult) error) error {
+// resolvePending decodes or skips the pending block, when the data chunk of
+// the next block arrives with nextLen bytes, or with nextLen 0 at the end.
+// If the next block's search table is available (s.blockTable != nil) and
+// the block is as long as the pattern, the deferred hashes are checked to
+// decide. Otherwise the block is decoded (conservative).
+func (s *BlockSearcher) resolvePending(pattern []byte, fn func(SearchResult) error, nextLen int) error {
 	p := s.pending
 	s.pending = nil
 
 	skip := false
-	if p.deferHashes != nil && s.blockTable != nil {
+	// A match can reach past a shorter next block, whose table then misses its later windows.
+	// A valid data chunk holds a block of its size less a checksum and the longest size varint at least.
+	// A table of another layout doesn't answer the hashes.
+	if p.deferHashes != nil && s.blockTable != nil && sameSearchLayout(&p.cfg, &s.blockInfo) &&
+		nextLen-checksumSize-binary.MaxVarintLen64 >= len(pattern)-1 {
 		if !checkDeferredHashes(s.blockTable, s.blockReductions, s.blockInfo.baseTableSize, p.deferHashes) {
 			skip = true
 		}
@@ -1398,9 +1353,12 @@ func (s *BlockSearcher) resolvePending(pattern []byte, fn func(SearchResult) err
 			}
 		}
 		s.prevLazyStore = p.lazy
+		s.prevLazyStore.deferred = true
 		s.prevLazy = &s.prevLazyStore
 		s.prevBlock = nil
 		s.tailBuf = s.tailBuf[:0]
+		// The next table rules out only matches whose first window is in the block.
+		s.lead = p.lead
 		return nil
 	}
 
@@ -1477,6 +1435,36 @@ func (s *BlockSearcher) rescueTail(pattern []byte, fn func(SearchResult) error) 
 	return nil
 }
 
+// lookBack decodes the skipped block held in prevLazy for the boundary scan of
+// blk, the block at blockOff, when blk continues the pattern from one of the last
+// lead bytes of the skipped block: a match can start there without a window in
+// its table (see lead). With blk nil it decodes the skipped block regardless.
+func (s *BlockSearcher) lookBack(blk, pattern []byte, lead int, blockOff int64) error {
+	lb := s.prevLazy
+	if lb == nil || blk != nil && !leadContinues(blk, pattern, min(lead, lb.decompLen)) {
+		return nil
+	}
+	prev := lb.decode()
+	if prev == nil {
+		return ErrCorrupt
+	}
+	if s.collectStats {
+		// Re-classify the block: decoded for the boundary scan, not skipped.
+		s.stats.BlocksSkipped--
+		if lb.deferred {
+			s.stats.BlocksDeferredSkipped--
+		}
+		s.stats.CompBytesSkipped -= int64(len(lb.chunkData))
+		s.stats.BlocksSearched++
+		s.stats.BlocksBoundaryScanned++
+		s.stats.UncompBytesSearched += int64(len(prev))
+	}
+	s.prevBlock = prev
+	s.prevLazy = nil
+	s.updateTail(prev, blockOff, len(pattern)-1)
+	return nil
+}
+
 // bufferSkippedBlock reads and buffers a compressed block's data for lazy PrevBlock().
 func (s *BlockSearcher) bufferSkippedBlock(chunkType byte, chunkLen int) (decompLen int, err error) {
 	// The chunk length gives the size of an uncompressed block: reject it before reading the body.
@@ -1487,22 +1475,12 @@ func (s *BlockSearcher) bufferSkippedBlock(chunkType byte, chunkLen int) (decomp
 	if !s.readFull(s.buf[:chunkLen]) {
 		return 0, s.err
 	}
-	switch chunkType {
-	case chunkTypeUncompressedData:
-		decompLen = chunkLen - checksumSize
-	case chunkTypeMinLZSIMD:
-		if decompLen, _, err = simdChunkHeader(s.buf[:chunkLen], s.maxBlock); err != nil {
-			return 0, err
-		}
-	default:
-		n, _, err := minLZChunkLen(s.buf[checksumSize : checksumSize+min(chunkLen-checksumSize, 10)])
-		if err != nil {
-			return 0, ErrCorrupt
-		}
-		if n > s.maxBlock {
-			return 0, ErrTooLarge
-		}
-		decompLen = n
+	decompLen, typ, _, err := chunkBlock(chunkType, s.buf[:chunkLen], s.maxBlock, s.simd)
+	if err == nil {
+		_, err = blockDictOf(s.dict, typ, decompLen, s.maxBlock)
+	}
+	if err != nil {
+		return 0, err
 	}
 	// Hand s.buf to the lazy block and reclaim the previous lazy block's buffer.
 	// This avoids an alloc+copy on every skipped block.
@@ -1513,6 +1491,7 @@ func (s *BlockSearcher) bufferSkippedBlock(chunkType byte, chunkLen int) (decomp
 	s.prevLazyStore = lazyBlock{
 		chunkData: s.buf[:chunkLen],
 		chunkType: chunkType,
+		dict:      s.dict,
 		decompLen: decompLen,
 		ignoreCRC: s.ignoreCRC,
 	}
@@ -1570,6 +1549,58 @@ func patternCanUseConfig(cfg *SearchTableConfig, pattern []byte) bool {
 		// decoded, so report usable in either case — even when the pattern is
 		// shorter than matchLen.
 		return len(cfg.longPrefix) > 0 && bytes.Contains(pattern, cfg.longPrefix)
+	}
+	return false
+}
+
+// patternLead returns the number of bytes of pattern before its first prefix
+// under cfg. A match can start that many bytes before the end of a block without
+// a window in the table of the block, as its prefixes all start in the next block.
+func patternLead(cfg *SearchTableConfig, pattern []byte) int {
+	switch cfg.tableType {
+	case searchTableTypeBytePrefix:
+		for i, b := range pattern {
+			if bytes.IndexByte(cfg.prefixBytes[:], b) >= 0 {
+				return i
+			}
+		}
+	case searchTableTypeMaskPrefix:
+		for i, b := range pattern {
+			if cfg.prefixMask[b>>3]&(1<<(b&7)) != 0 {
+				return i
+			}
+		}
+	case searchTableTypeLongPrefix:
+		return max(bytes.Index(pattern, cfg.longPrefix), 0)
+	}
+	return 0
+}
+
+// leadCovered reports whether a block of n bytes at least, with a table of cfg (nil if it has none), can be decided
+// while the skipped block before it is held with lead. The table rules out a match from the last lead bytes of the
+// skipped block when the block holds the match up to the end of the window after its first prefix: a match can pass
+// a shorter block, and a final block lacks the window after a prefix-only pattern. A table with a smaller lead, of
+// another config, has that prefix in the skipped block. A block without a table is decoded, and lookBack checks it.
+func leadCovered(cfg *SearchTableConfig, table, pattern []byte, lead, n int) bool {
+	if table == nil {
+		return n >= len(pattern)-1
+	}
+	j := patternLead(cfg, pattern)
+	end := len(pattern)
+	if cfg.tableType == searchTableTypeLongPrefix {
+		end = max(end, j+len(cfg.longPrefix)+int(cfg.matchLen)+int(cfg.extras))
+	}
+	return lead <= j && n >= end-1
+}
+
+// leadContinues reports whether blk starts with pattern[k:], or is a start of
+// it, for some k from 1 to lead: a match that starts k bytes before blk goes on in it.
+func leadContinues(blk, pattern []byte, lead int) bool {
+	for k := 1; k <= min(lead, len(pattern)-1); k++ {
+		rest := pattern[k:]
+		if bytes.HasPrefix(blk, rest[:min(len(rest), len(blk))]) {
+			return true
+		}
 	}
 	return false
 }

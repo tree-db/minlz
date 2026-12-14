@@ -100,7 +100,7 @@ jobs:
       run: GOOS=linux GOARCH=386 go test -short ./...
 
     - name: Build mz
-      run: go build github.com/minio/minlz/cmd/mz&&./mz c -verify -o=comp.mz mz&&./mz d -rm comp.mz&&rm ./mz&&rm comp
+      run: go build github.com/tree-db/minlz/cmd/mz&&./mz c -verify -o=comp.mz mz&&./mz d -rm comp.mz&&rm ./mz&&rm comp
 
     - name: goreleaser deprecation
       run: curl -sfL https://git.io/goreleaser | VERSION=v2.18.2 sh -s -- check
@@ -131,11 +131,10 @@ jobs:
         # The pivco fuzzers compare the kernel tiers; the NEON kernels get no other direct fuzzing.
         # noasm leaves only the generic tier.
         include:
-          # Anchored: FuzzDecodeBlock also matches FuzzDecodeBlockFixed, and is a root fuzzer name.
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: '^FuzzDecodeBlock$' }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: '^FuzzDecodeBlock$' }
-          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeBlockFixed }
-          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeBlockFixed }
+          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
+          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeAnyTable }
+          - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
+          - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzDecodeFixedTable }
           - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
           - { os: ubuntu-24.04-arm, tags: nounsafe, pkg: ./internal/pivco, tests: FuzzRoundTripBlock }
           - { os: ubuntu-24.04-arm, tags: '', pkg: ./internal/pivco, tests: FuzzTable }

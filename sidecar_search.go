@@ -23,7 +23,6 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
-	"slices"
 )
 
 // blockTableEntry is one search table associated with a block.
@@ -54,6 +53,8 @@ type pendingDecode struct {
 	// the previous block. In that case prevBlock is cleared after this
 	// block so a single false positive doesn't cascade into the next.
 	tableNoMatch bool
+	// lead is the lead of the skipped block before this one (SidecarSearcher.lead).
+	lead int
 }
 
 // SidecarSearcher searches a main MinLZ data stream (via io.ReaderAt) using
@@ -83,12 +84,19 @@ type SidecarSearcher struct {
 	// match to remain possible.
 	sideDeferred       *remoteRef
 	sideDeferredHashes []uint32
-	sideDeferredBase   uint8 // baseTableSize of the deferred block's table
+	sideDeferredCfg    SearchTableConfig // of the deferred block's table
+	sideDeferredLead   int               // patternLead of the deferred block's table: lead if it is skipped
 
 	// Search state.
 	prevBlock []byte // decoded previous block (nil if not yet decoded / skipped)
+	prevBuf   decBuf // the buffer of prevBlock
 	prevLazy  *lazyMainBlock
-	deferred  []deferredMatch // pending ErrSearchForward re-dispatches, in stream order
+	// lead is set while prevLazy holds a block skipped on its table: the number
+	// of pattern bytes before the first prefix of that table (patternLead). A
+	// match can start that many bytes before the end of the skipped block, so the
+	// next block decides whether it must be decoded after all (lookBack).
+	lead     int
+	deferred []deferredMatch // pending ErrSearchForward re-dispatches, in stream order
 	// tailBuf holds the last len(pattern)-1 bytes of the current contiguous run
 	// of decoded blocks (mirrors BlockSearcher.tailBuf). It lets the boundary
 	// scan and the skip/defer guards see a match that straddles 3+ blocks — e.g.
@@ -122,7 +130,12 @@ type SidecarSearcher struct {
 	maxBlockCfg  int         // configured ceiling, set once at construction
 	simd         bool        // the sidecar identifier allows SIMD chunks in the main stream
 	concurrency  int         // blocks decoded and scanned concurrently
-	bufs         chan []byte // decoded blocks for reuse
+	bufs         chan decBuf // decoded blocks for reuse
+	// dict is the dictionary of the stream, from the main stream's dictionary chunk that the sidecar references,
+	// once wantDict is cleared: an identifier with the dictionary flag sets it until that reference (SPEC_DICT.md 3.5).
+	dict     *Dict
+	wantDict bool
+	dicts    streamDicts
 
 	// Cumulative state during a single Search call.
 	blockStart   int64 // uncompressed offset where the next block begins
@@ -155,6 +168,8 @@ type lazyMainBlock struct {
 	ignoreCRC  bool
 	maxBlock   int
 	simd       bool
+	dict       *Dict
+	deferred   bool // the deferred block: counted in BlocksDeferredSkipped if it is skipped
 }
 
 // NewSidecarSearcher creates a searcher reading the sidecar sequentially
@@ -181,8 +196,9 @@ func NewSidecarSearcher(main io.ReaderAt, sidecar io.Reader, opts ...BlockSearch
 	s.maxBlock = tmp.maxBlock
 	s.maxBlockCfg = s.maxBlock
 	s.concurrency = tmp.concurrency
+	s.dicts = tmp.dicts
 	// Blocks in flight, plus prevBlock and a deferred match.
-	s.bufs = make(chan []byte, s.concurrency+2)
+	s.bufs = make(chan decBuf, s.concurrency+2)
 	return s
 }
 
@@ -228,6 +244,7 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 	s.deferred = nil
 	s.prevBlock = nil
 	s.prevLazy = nil
+	s.lead = 0
 	s.tailBuf = s.tailBuf[:0]
 	s.tailRescue = false
 	s.skippedOff = -1
@@ -244,27 +261,26 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 		return ErrSidecarInvalid
 	}
 	chunkLen := int(s.tmp[1]) | int(s.tmp[2])<<8 | int(s.tmp[3])<<16
-	if chunkLen > magicBodyLen {
+	if chunkLen > maxStreamIDLen {
 		return ErrUnsupported
 	}
-	if chunkLen != magicBodyLen {
+	if chunkLen < magicBodyLen {
 		return ErrSidecarInvalid
 	}
-	var body [magicBodyLen]byte
-	if _, err := s.readFull(body[:]); err != nil {
+	var body [maxStreamIDLen]byte
+	if _, err := s.readFull(body[:chunkLen]); err != nil {
 		return err
 	}
-	if string(body[:len(magicBody)]) != magicBody {
-		return ErrUnsupported
-	}
-	mb, err := streamBlockSizeFromHeaderByte(body[magicBodyLen-1])
+	id, err := parseMinLZStreamID(body[:chunkLen])
 	if err != nil {
 		return err
 	}
-	s.simd = body[magicBodyLen-1]&streamFlagSIMD != 0
+	mb := id.maxBlock
+	s.simd = id.simd
 	s.sideMaxBlk = mb
 	// Effective cap = min(configured ceiling, this stream's declared max).
 	s.maxBlock = min(s.maxBlockCfg, mb)
+	s.dict, s.wantDict = nil, id.dict
 
 	// Pending decode batch — list of refs whose pending tables don't prove
 	// absence, accumulated so the I/O can be coalesced.
@@ -299,6 +315,10 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 		// a stream identifier or skippable chunks may follow.
 		if !streamOpen && ct != ChunkTypeStreamIdentifier && (ct <= maxNonSkippableChunk || ct >= chunkTypeSearchInfo && ct <= chunkTypeRemoteBlockRef) {
 			return fmt.Errorf("%w: chunk 0x%02x after EOF chunk", ErrSidecarInvalid, ct)
+		}
+		// Only search info comes before the reference to the dictionary chunk (SPEC_DICT.md A.3).
+		if s.wantDict && ct != chunkTypeSearchInfo && ct != chunkTypeRemoteBlockRef {
+			return fmt.Errorf("%w: chunk 0x%02x before the reference to the dictionary chunk", ErrSidecarInvalid, ct)
 		}
 		switch ct {
 		case chunkTypeSearchInfo:
@@ -410,7 +430,7 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 			if err != nil {
 				return err
 			}
-			refs, err := parseRemoteBlockRef(payload, s.sideMaxBlk)
+			refs, err := parseRemoteBlockRef(payload, s.sideMaxBlk, s.wantDict)
 			if err != nil {
 				return err
 			}
@@ -419,12 +439,28 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 			// same chunk have no tables.
 			tablesForFirst := s.pending
 			s.pending = nil
+			if s.wantDict {
+				// The first is the dictionary chunk, which no table comes before.
+				s.wantDict = false
+				if s.dict, err = s.readDict(refs[0].offset); err != nil {
+					return err
+				}
+				refs = refs[1:]
+			}
+			for i := range refs {
+				refs[i].dict = s.dict
+			}
 			// Resolve any deferred block using the NEW tables (this 0x47
 			// belongs to the next block, whose tables are tablesForFirst).
 			// If all absent hashes from the deferred block are present in
 			// the new table, decode the deferred; otherwise skip it.
 			if s.sideDeferred != nil {
-				if err := s.resolveSideDeferred(tablesForFirst, &batch, flushBatch, fn); err != nil {
+				next := tablesForFirst
+				if len(refs) == 0 || refs[0].uncompSize < len(pattern)-1 {
+					// A match can reach past a shorter next block, whose table then misses its later windows.
+					next = nil
+				}
+				if err := s.resolveSideDeferred(next, &batch, flushBatch, fn); err != nil {
 					return err
 				}
 			}
@@ -438,7 +474,18 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 				}
 				s.countSkipped(ref.offset)
 				s.tailRescue = false
-				skip, anyUsable, emptySkip := s.blockDecision(tables, pattern)
+				lead := s.lead
+				s.lead = 0
+				// A match from the skipped block before can pass a block shorter than the
+				// pattern, whose table then lacks it: decode the skipped block first, so
+				// the boundary checks below see its tail.
+				if lead > 0 && ref.uncompSize < len(pattern)-1 {
+					if err := s.lookBack(nil, pattern, lead, ref.offset); err != nil {
+						return err
+					}
+					lead = 0
+				}
+				skip, anyUsable, by := s.blockDecision(tables, pattern)
 				if s.bail && !anyUsable {
 					return ErrSearchTablesUnusable
 				}
@@ -450,6 +497,14 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 					// happened to be a pattern prefix every skip would be vetoed.
 					if err := flushBatch(); err != nil {
 						return err
+					}
+					// When the table proving the skip can't rule out a match from the skipped block
+					// before, decode that block, so the boundary check below sees its tail.
+					if lead > 0 && !leadCovered(&by.cfg, by.table, pattern, lead, ref.uncompSize) {
+						if err := s.lookBack(nil, pattern, lead, ref.offset); err != nil {
+							return err
+						}
+						lead = 0
 					}
 				}
 				if skip && (len(s.tailBuf) == 0 || !canBoundaryMatch(s.tailBuf, pattern)) {
@@ -466,12 +521,13 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 						ignoreCRC:  s.ignoreCRC,
 						maxBlock:   s.maxBlock,
 						simd:       s.simd,
+						dict:       ref.dict,
 					}
 					s.prevBlock = nil
 					s.tailBuf = s.tailBuf[:0]
 					// An all-zero table can't prove absence in a no-overlap final
 					// block; remember it so end-of-stream scans this block.
-					s.tailRescue = emptySkip
+					s.tailRescue = tableAllZero(by.table)
 					s.tailRescueRef = ref
 					s.tailRescueOff = s.blockStart
 					if len(s.deferred) > 0 {
@@ -480,6 +536,7 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 						}
 					}
 					s.blockStart += int64(ref.uncompSize)
+					s.lead = patternLead(&by.cfg, pattern)
 					continue
 				}
 				// Deferred-decode optimisation (SPEC §B.4): when the table
@@ -496,11 +553,19 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 						if err := flushBatch(); err != nil {
 							return err
 						}
+						// The single stream info doesn't make the tables of the blocks the same config.
+						if lead > 0 && !leadCovered(&t.cfg, t.table, pattern, lead, ref.uncompSize) {
+							if err := s.lookBack(nil, pattern, lead, ref.offset); err != nil {
+								return err
+							}
+							lead = 0
+						}
 						if len(s.tailBuf) == 0 || !canBoundaryMatch(s.tailBuf, pattern) {
 							refCopy := ref
 							s.sideDeferred = &refCopy
 							s.sideDeferredHashes = hashes
-							s.sideDeferredBase = t.cfg.baseTableSize
+							s.sideDeferredCfg = t.cfg
+							s.sideDeferredLead = patternLead(&t.cfg, pattern)
 							if s.collectStats {
 								s.stats.BlocksDeferred++
 							}
@@ -513,6 +578,8 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 								ignoreCRC:  s.ignoreCRC,
 								maxBlock:   s.maxBlock,
 								simd:       s.simd,
+								dict:       ref.dict,
+								deferred:   true,
 							}
 							// Do NOT advance blockStart here — the deferred
 							// resolution path advances it: processBlock advances
@@ -533,7 +600,7 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 						return err
 					}
 				}
-				batch = append(batch, pendingDecode{ref: ref, tables: tables, tableNoMatch: skip})
+				batch = append(batch, pendingDecode{ref: ref, tables: tables, tableNoMatch: skip, lead: lead})
 			}
 
 		case chunkTypeEOF:
@@ -579,6 +646,7 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 			s.pending = nil
 			s.prevBlock = nil
 			s.prevLazy = nil
+			s.lead = 0
 			s.tailBuf = s.tailBuf[:0]
 			s.streamInfos = s.streamInfos[:0]
 			streamOpen = false
@@ -607,30 +675,30 @@ func (s *SidecarSearcher) Search(pattern []byte, fn func(SearchResult) error) er
 				return err
 			}
 			s.countLastSkipped()
-			if cl > magicBodyLen {
+			if cl > maxStreamIDLen {
 				return ErrUnsupported
 			}
-			if cl != magicBodyLen {
+			if cl < magicBodyLen {
 				return ErrSidecarInvalid
 			}
-			var body [magicBodyLen]byte
-			if _, err := s.readFull(body[:]); err != nil {
+			var body [maxStreamIDLen]byte
+			if _, err := s.readFull(body[:cl]); err != nil {
 				return err
 			}
-			if string(body[:len(magicBody)]) != magicBody {
-				return ErrUnsupported
-			}
-			mb, err := streamBlockSizeFromHeaderByte(body[magicBodyLen-1])
+			id, err := parseMinLZStreamID(body[:cl])
 			if err != nil {
 				return err
 			}
-			s.simd = body[magicBodyLen-1]&streamFlagSIMD != 0
+			mb := id.maxBlock
+			s.simd = id.simd
 			s.sideMaxBlk = mb
 			s.maxBlock = min(s.maxBlockCfg, mb)
+			s.dict, s.wantDict = nil, id.dict
 			// New stream — offsets/context don't cross stream boundaries.
 			s.blockStart = 0
 			s.prevBlock = nil
 			s.prevLazy = nil
+			s.lead = 0
 			s.tailBuf = s.tailBuf[:0]
 
 		default:
@@ -698,7 +766,7 @@ func (s *SidecarSearcher) rescueTail(pattern []byte, fn func(SearchResult) error
 	}
 	s.tailRescue = false
 	s.skippedOff = -1 // the block is searched after all
-	blk, err := readAndDecodeMainBlock(s.main, s.tailRescueRef.offset, s.tailRescueRef.uncompSize, s.maxBlock, s.simd, s.ignoreCRC)
+	blk, err := readAndDecodeMainBlock(s.main, s.tailRescueRef.offset, s.tailRescueRef.uncompSize, s.maxBlock, s.simd, s.ignoreCRC, s.tailRescueRef.dict)
 	if err != nil {
 		return err
 	}
@@ -741,8 +809,9 @@ func (s *SidecarSearcher) resolveSideDeferred(nextTables []blockTableEntry, batc
 	}()
 
 	// Decide. Without a usable next-block table, decode conservatively.
+	// A table of another layout doesn't answer the hashes.
 	skip := false
-	if len(nextTables) > 0 && nextTables[0].table != nil {
+	if len(nextTables) > 0 && nextTables[0].table != nil && sameSearchLayout(&s.sideDeferredCfg, &nextTables[0].cfg) {
 		t := &nextTables[0]
 		// Per SPEC §B.4: ALL absent hashes must be present in the next
 		// block's table for the boundary match to remain possible.
@@ -770,6 +839,8 @@ func (s *SidecarSearcher) resolveSideDeferred(nextTables []blockTableEntry, batc
 		s.prevBlock = nil
 		// Advance past the skipped deferred block.
 		s.blockStart += int64(s.sideDeferred.uncompSize)
+		// The next table rules out only matches whose first window is in the block.
+		s.lead = s.sideDeferredLead
 		return nil
 	}
 	// Decode the deferred block — flush so prevBlock is updated to its
@@ -787,12 +858,14 @@ func (s *SidecarSearcher) resolveSideDeferred(nextTables []blockTableEntry, batc
 //     be decoded.
 //   - If no tables are usable (or none are present at all), the caller falls
 //     back to decode (or bails).
-func (s *SidecarSearcher) blockDecision(tables []blockTableEntry, pattern []byte) (skip, anyUsable, emptySkip bool) {
+//
+// by is the table that proves absence.
+func (s *SidecarSearcher) blockDecision(tables []blockTableEntry, pattern []byte) (skip, anyUsable bool, by *blockTableEntry) {
 	if len(tables) == 0 {
 		if s.collectStats {
 			s.stats.TablesMissing++
 		}
-		return false, false, false
+		return false, false, nil
 	}
 	for i := range tables {
 		t := &tables[i]
@@ -807,9 +880,7 @@ func (s *SidecarSearcher) blockDecision(tables []blockTableEntry, pattern []byte
 		}
 		anyUsable = true
 		if !mightMatch {
-			// emptySkip: an all-zero table can't prove absence in a no-overlap
-			// final block, so the caller must scan that block at end-of-stream.
-			return true, true, tableAllZero(t.table)
+			return true, true, t
 		}
 	}
 	if !anyUsable {
@@ -817,7 +888,7 @@ func (s *SidecarSearcher) blockDecision(tables []blockTableEntry, pattern []byte
 			s.stats.TablesUnusable++
 		}
 	}
-	return false, anyUsable, false
+	return false, anyUsable, nil
 }
 
 // decodeBatch issues one (or, in pathological cases, more) ReadAt(s) to fetch
@@ -925,6 +996,7 @@ func (p *readPiece) read(r io.ReaderAt, b []byte) {
 // occurrence in it.
 type blockScan struct {
 	decoded []byte
+	buf     decBuf // the buffer of decoded
 	matches []int
 	rest    int // offset from which dispatch scans for more matches, or -1
 	err     error
@@ -962,17 +1034,17 @@ func (s *SidecarSearcher) scanBlock(buf []byte, bufOff int64, ref remoteRef, pat
 	if cl < checksumSize {
 		return blockScan{err: ErrCorrupt}
 	}
-	var dst []byte
+	var db decBuf
 	select {
-	case dst = <-s.bufs:
+	case db = <-s.bufs:
 	default:
 	}
-	decoded, err := decodeDataChunk(dst, ct, payload, ref.uncompSize, s.maxBlock, s.simd, s.ignoreCRC)
+	decoded, err := decodeDataChunk(&db, ct, payload, ref.uncompSize, s.maxBlock, s.simd, s.ignoreCRC, ref.dict)
 	if err != nil {
 		return blockScan{err: err}
 	}
 	matches, rest := indexMatches(decoded, pattern, maxScanMatches)
-	return blockScan{decoded: decoded, matches: matches, rest: rest}
+	return blockScan{decoded: decoded, buf: db, matches: matches, rest: rest}
 }
 
 // indexMatches returns the offsets of up to limit occurrences of pattern in
@@ -1001,6 +1073,11 @@ func (s *SidecarSearcher) processBlock(r blockScan, pd pendingDecode, pattern []
 		s.stats.UncompBytesSearched += int64(len(decoded))
 	}
 	s.blockMatches = 0
+	if pd.lead > 0 {
+		if err := s.lookBack(decoded, pattern, pd.lead, pd.ref.offset); err != nil {
+			return err
+		}
+	}
 	blockOff := s.blockStart
 	s.blockStart += int64(len(decoded))
 	if len(s.deferred) > 0 {
@@ -1014,7 +1091,7 @@ func (s *SidecarSearcher) processBlock(r blockScan, pd pendingDecode, pattern []
 	if s.collectStats && s.blockMatches == 0 {
 		s.stats.BlocksFalsePositive++
 	}
-	old := s.prevBlock
+	old, oldBuf := s.prevBlock, s.prevBuf
 	if pd.tableNoMatch {
 		// Block was decoded only because the prev block forced a boundary
 		// check. The table already proved no match inside this block — do
@@ -1024,19 +1101,51 @@ func (s *SidecarSearcher) processBlock(r blockScan, pd pendingDecode, pattern []
 		}
 		s.prevBlock = nil
 	} else {
-		s.prevBlock = decoded
+		s.prevBlock, s.prevBuf = decoded, r.buf
 	}
 	s.prevLazy = nil
-	s.recycle(old)
+	s.recycle(old, oldBuf)
 	if s.prevBlock == nil {
-		s.recycle(decoded)
+		s.recycle(decoded, r.buf)
 	}
 	return nil
 }
 
-// recycle offers a decoded block for reuse unless a deferred match still holds
-// it. SearchResult.Blocks are only valid during the callback.
-func (s *SidecarSearcher) recycle(b []byte) {
+// lookBack decodes the skipped block held in prevLazy for the boundary scan of
+// blk, the block of the reference at nextOff, when blk continues the pattern from
+// one of the last lead bytes of the skipped block: a match can start there without
+// a window in its table (see lead). With blk nil it decodes the skipped block
+// regardless. The block of blk starts at s.blockStart.
+func (s *SidecarSearcher) lookBack(blk, pattern []byte, lead int, nextOff int64) error {
+	lb := s.prevLazy
+	if lb == nil || blk != nil && !leadContinues(blk, pattern, min(lead, lb.uncompSize)) {
+		return nil
+	}
+	prev, err := readAndDecodeMainBlock(lb.main, lb.offset, lb.uncompSize, lb.maxBlock, lb.simd, lb.ignoreCRC, lb.dict)
+	if err != nil {
+		return err
+	}
+	if s.collectStats {
+		// Re-classify the block: decoded for the boundary scan, not skipped. countSkipped counted it already.
+		s.stats.BlocksSkipped--
+		if lb.deferred {
+			s.stats.BlocksDeferredSkipped--
+		}
+		s.stats.CompBytesSkipped -= nextOff - lb.offset - 4
+		s.stats.BlocksSearched++
+		s.stats.BlocksBoundaryScanned++
+		s.stats.UncompBytesSearched += int64(len(prev))
+	}
+	// prev is not from s.bufs, and prevBuf may hold a buffer recycled already.
+	s.prevBlock, s.prevBuf = prev, decBuf{}
+	s.prevLazy = nil
+	s.updateTail(prev, s.blockStart, len(pattern)-1)
+	return nil
+}
+
+// recycle offers the buffer db of a decoded block b for reuse unless a deferred
+// match still holds b. SearchResult.Blocks are only valid during the callback.
+func (s *SidecarSearcher) recycle(b []byte, db decBuf) {
 	if len(b) == 0 {
 		return
 	}
@@ -1046,7 +1155,7 @@ func (s *SidecarSearcher) recycle(b []byte) {
 		}
 	}
 	select {
-	case s.bufs <- b:
+	case s.bufs <- db:
 	default:
 	}
 }
@@ -1260,9 +1369,26 @@ func (s *SidecarSearcher) discard(n int) error {
 	return err
 }
 
+// readDict reads the dictionary chunk at offset off in the main stream, and returns its dictionary (SPEC_DICT.md 3.5).
+func (s *SidecarSearcher) readDict(off int64) (*Dict, error) {
+	var hdr [4]byte
+	if n, err := s.main.ReadAt(hdr[:], off); n < len(hdr) {
+		if err == nil || errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	if hdr[0] != chunkTypeDict && hdr[0] != chunkTypeDictID {
+		return nil, fmt.Errorf("%w: expected a dictionary chunk at offset %d, got 0x%02x", ErrSidecarInvalid, off, hdr[0])
+	}
+	n := int(hdr[1]) | int(hdr[2])<<8 | int(hdr[3])<<16
+	return s.dicts.read(io.NewSectionReader(s.main, off+4, int64(n)), hdr[0], n)
+}
+
 // readAndDecodeMainBlock fetches and decodes a block from the main stream
 // via a single ReadAt. Returns the decoded bytes (newly allocated).
-func readAndDecodeMainBlock(main io.ReaderAt, offset int64, uncomp, maxBlock int, simd, ignoreCRC bool) ([]byte, error) {
+// d is the dictionary of the stream of the block, or nil.
+func readAndDecodeMainBlock(main io.ReaderAt, offset int64, uncomp, maxBlock int, simd, ignoreCRC bool, d *Dict) ([]byte, error) {
 	maxLen := MaxEncodedLen(uncomp) + obufHeaderLen + binary.MaxVarintLen64
 	buf := make([]byte, maxLen)
 	n, err := main.ReadAt(buf, offset)
@@ -1287,73 +1413,91 @@ func readAndDecodeMainBlock(main io.ReaderAt, offset int64, uncomp, maxBlock int
 		}
 		buf = extra
 	}
-	return decodeDataChunk(nil, ct, buf[4:4+cl], uncomp, maxBlock, simd, ignoreCRC)
+	return decodeDataChunk(&decBuf{}, ct, buf[4:4+cl], uncomp, maxBlock, simd, ignoreCRC, d)
 }
 
-// decodeDataChunk decodes the payload of a data chunk into dst, which is
-// grown if needed. simd allows SIMD chunks.
-func decodeDataChunk(dst []byte, chunkType byte, payload []byte, uncompHint, maxBlock int, simd, ignoreCRC bool) ([]byte, error) {
+// chunkBlock returns the decoded size, the block type and the block of the payload of a data chunk of type ct,
+// whose checksum or hash it skips: for chunk 0x01, type 0 and the stored data.
+// simd allows SIMD chunks. It checks the sizes, not the dictionary of the block (blockDictOf).
+func chunkBlock(ct byte, payload []byte, maxBlock int, simd bool) (n, typ int, block []byte, err error) {
 	if len(payload) < checksumSize {
-		return nil, ErrCorrupt
+		return 0, 0, nil, ErrCorrupt
 	}
-	checksum := uint32(payload[0]) | uint32(payload[1])<<8 | uint32(payload[2])<<16 | uint32(payload[3])<<24
-	body := payload[checksumSize:]
+	switch ct {
+	case chunkTypeUncompressedData:
+		n, block = len(payload)-checksumSize, payload[checksumSize:]
+	case chunkTypeMinLZCompressedData, chunkTypeMinLZCompressedDataCompCRC:
+		var h int
+		if n, h, typ, err = minLZChunkHeader(payload[checksumSize:]); err != nil {
+			return 0, 0, nil, err
+		}
+		block = payload[checksumSize+h:]
+	case chunkTypeMinLZSIMD:
+		if !simd {
+			return 0, 0, nil, ErrCorrupt
+		}
+		return simdChunkBlock(payload, maxBlock)
+	default:
+		return 0, 0, nil, ErrUnsupported
+	}
+	switch {
+	case n > maxBlock:
+		err = ErrTooLarge
+	case ct != chunkTypeUncompressedData && (n == 0 || n < len(block)):
+		err = ErrCorrupt
+	}
+	return n, typ, block, err
+}
+
+// decodeDataChunk decodes the payload of a data chunk to b, and returns the output.
+// d is the dictionary of the stream, or nil: blocks of types 2-5 use it, and b keeps its content in front of the output.
+// simd allows SIMD chunks. If uncompHint is not 0, the output must have that size.
+func decodeDataChunk(b *decBuf, chunkType byte, payload []byte, uncompHint, maxBlock int, simd, ignoreCRC bool, d *Dict) ([]byte, error) {
+	n, typ, block, err := chunkBlock(chunkType, payload, maxBlock, simd)
+	if err != nil {
+		return nil, err
+	}
+	bd, err := blockDictOf(d, typ, n, maxBlock)
+	if err != nil {
+		return nil, err
+	}
+	if uncompHint != 0 && n != uncompHint {
+		return nil, fmt.Errorf("%w: decompressed size %d != hint %d", ErrSidecarInvalid, n, uncompHint)
+	}
+	sd := bd
+	if b.d != nil && b.d == d && len(d.content)+n <= cap(b.b) {
+		// Blocks without the dictionary keep its content where b holds it, for the blocks with it after them.
+		sd = d
+	}
+	dst, cl := b.room(n, sd, maxBlock, 0)
+	out := dst[cl:]
+	checksum := binary.LittleEndian.Uint32(payload)
 	switch chunkType {
 	case chunkTypeUncompressedData:
-		if !ignoreCRC && crc(body) != checksum {
+		copy(out, block)
+		if !ignoreCRC && crc(out) != checksum {
 			return nil, ErrCRC
 		}
-		if uncompHint != 0 && len(body) != uncompHint {
-			return nil, fmt.Errorf("%w: uncompressed size mismatch: %d != %d", ErrSidecarInvalid, len(body), uncompHint)
+	case chunkTypeMinLZSIMD:
+		if bd == nil {
+			dst = out
 		}
-		out := slices.Grow(dst[:0], len(body))[:len(body)]
-		copy(out, body)
-		return out, nil
-	case chunkTypeMinLZCompressedData, chunkTypeMinLZCompressedDataCompCRC:
-		n, hdrSize, err := minLZChunkLen(body)
-		if err != nil {
+		if err := decodeSIMDChunkDict(dst, payload, block, bd, typ == simdPhraseBlockType, ignoreCRC); err != nil {
 			return nil, err
 		}
-		if n > maxBlock {
-			return nil, ErrTooLarge
-		}
-		// Only uncompressed chunks may be empty (SPEC.md 4.4, 4.5).
-		if n == 0 {
-			return nil, ErrCorrupt
-		}
-		if uncompHint != 0 && n != uncompHint {
-			return nil, fmt.Errorf("%w: decompressed size %d != hint %d", ErrSidecarInvalid, n, uncompHint)
-		}
-		out := slices.Grow(dst[:0], n)[:n]
-		if ret := minLZDecode(out, body[hdrSize:]); ret != 0 {
+	default:
+		if !decodeMinLZBlock(dst, cl, block, typ, bd) {
 			return nil, ErrCorrupt
 		}
 		toCRC := out
 		if chunkType == chunkTypeMinLZCompressedDataCompCRC {
-			toCRC = body[hdrSize:]
+			toCRC = block
 		}
 		if !ignoreCRC && crc(toCRC) != checksum {
 			return nil, ErrCRC
 		}
-		return out, nil
-	case chunkTypeMinLZSIMD:
-		if !simd {
-			return nil, ErrCorrupt
-		}
-		n, block, err := simdChunkHeader(payload, maxBlock)
-		if err != nil {
-			return nil, err
-		}
-		if uncompHint != 0 && n != uncompHint {
-			return nil, fmt.Errorf("%w: decompressed size %d != hint %d", ErrSidecarInvalid, n, uncompHint)
-		}
-		out := slices.Grow(dst[:0], n)[:n]
-		if err := decodeSIMDChunk(out, payload, block, ignoreCRC); err != nil {
-			return nil, err
-		}
-		return out, nil
 	}
-	return nil, ErrUnsupported
+	return out, nil
 }
 
 // wrapLazyMainBlock adapts lazyMainBlock to the lazyBlock structure that
@@ -1366,6 +1510,7 @@ func wrapLazyMainBlock(lb *lazyMainBlock) *lazyBlock {
 		decompLen:  lb.uncompSize,
 		maxBlock:   lb.maxBlock,
 		simd:       lb.simd,
+		dict:       lb.dict,
 		ignoreCRC:  lb.ignoreCRC,
 	}
 }
