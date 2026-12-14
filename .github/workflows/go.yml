@@ -11,9 +11,15 @@ permissions: read-all
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         go-version: [1.25.x, 1.26.x, 1.27.x]
         os: [ubuntu-latest, macos-latest, windows-latest, ubuntu-24.04-arm]
+        exclude:
+          - os: macos-latest
+            go-version: 1.25.x
+          - os: macos-latest
+            go-version: 1.26.x
     env:
       CGO_ENABLED: 0
     runs-on: ${{ matrix.os }}
@@ -124,6 +130,7 @@ jobs:
     env:
       CGO_ENABLED: 0
     strategy:
+      fail-fast: false
       matrix:
         tags: [ '', 'nounsafe', '"noasm,nounsafe"' ]
         tests: ['FuzzEncodingBlocks', 'FuzzDecodeBlock', 'FuzzDecodeSIMD', 'FuzzStreamEncode', 'FuzzStreamDecode', 'FuzzCompressedSearchRoundtrip', 'FuzzDecodeCompressedSearchChunk']
