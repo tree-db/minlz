@@ -27,13 +27,13 @@ jobs:
         cache: false
     - uses: actions/checkout@v7.0.1
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/go/pkg/mod
         key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
         restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
     - name: Restore Go build cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -56,7 +56,7 @@ jobs:
         GOOS=wasip1 GOARCH=wasm go build -trimpath ./...
     - name: Save Go build cache (main only)
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -74,13 +74,13 @@ jobs:
         cache: false
     - uses: actions/checkout@v7.0.1
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/go/pkg/mod
         key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
         restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
     - name: Restore Go build cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -89,7 +89,7 @@ jobs:
       run: go test -trimpath -cpu=4 -short -race -timeout=12m -tags=nounsafe ./...
     - name: Save Go build cache (main only)
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -107,13 +107,13 @@ jobs:
         cache: false
     - uses: actions/checkout@v7.0.1
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/go/pkg/mod
         key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
         restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-
     - name: Restore Go build cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -124,7 +124,7 @@ jobs:
         go test -trimpath -short -tags=noasm ./...
     - name: Save Go build cache (main only)
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ~/.cache/go-build
         key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ github.job }}-${{ github.sha }}
@@ -140,7 +140,7 @@ jobs:
         cache: false
     - uses: actions/checkout@v7.0.1
     - name: Cache Go modules
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/go/pkg/mod
         key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('**/go.sum') }}
